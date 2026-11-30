@@ -230,6 +230,18 @@ async function finalizeMaskyooCall({ uuid, callInfo, recordId, airtableConfig },
             console.log(`📞 answer-checker FAILED: ${ac.error} — call_status left unchanged`);
         }
         // נענה → מורידים אותו מרשימת הפולואפים
+        // Computer calls: the Maskyoo uuid is the rep's leg (user_phone = cdr_ani), so the checker falls
+        // back to a phone-number CDR search — which right after the call usually finds nothing yet and
+        // answers "No Answer [internal_leg_no_cdr]" even for long real conversations (2026-11-30: 16 of
+        // Efrat's answered calls, one with a ₪200 monthly donation). Not a real verdict: decide from the
+        // transcript analysis when there is one, else from the call duration.
+        if (ac.ok && (ac.method === 'internal_leg_no_cdr' || ac.newStatus === 'unknown')) {
+            const ans = typeof opts.aiAnswered === 'boolean' ? opts.aiAnswered : durationSec >= 30;
+            const st = ans ? 'Answered' : 'No Answer';
+            const p = await patchRecord(recordId, { call_status: st }, airtableConfig);
+            console.log(`📞 checker had no verdict (${ac.method}) → ${st} from ${typeof opts.aiAnswered === 'boolean' ? 'transcript' : 'duration ' + durationSec + 's'}: ${p.ok ? 'OK' : 'FAILED ' + (p.error || p.status)}`);
+            if (p.ok) { ac.newStatus = st; ac.skipped = false; }
+        }
         if (ac.ok && ac.newStatus === 'Answered') {
             const fu = await clearFollowUp(recordId, airtableConfig);
             console.log(`📅 follow-up removed (answered): ${fu.ok ? 'OK' : 'FAILED ' + (fu.error || fu.status)}`);
@@ -360,7 +372,8 @@ if (require.main === module) {
                     console.log(`📅 follow-up removed (phone answered): ${fu.ok ? 'OK' : 'FAILED ' + (fu.error || fu.status)}`);
                 } else {
                     // call_status נקבע ע"י המתודה האמינה (CDR + VAD) — answer-checker הוא הסמכות, לא שדה ה-AI
-                    await finalizeMaskyooCall({ uuid, callInfo, recordId, airtableConfig }, { checkStatus: !olderCall });
+                    await finalizeMaskyooCall({ uuid, callInfo, recordId, airtableConfig },
+                        { checkStatus: !olderCall, aiAnswered: analysisResult.analysis?.call_answered });
                 }
             }
 
