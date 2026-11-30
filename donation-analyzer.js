@@ -17,9 +17,13 @@ const ANSWER_CHECKER_URL = process.env.ANSWER_CHECKER_URL || 'http://127.0.0.1:3
 
 // אם הלקוח נענה ויש לו פולואפ — מוחקים את 'Next Follow Up'
 function clearFollowUp(recordId, airtableConfig) {
+    return patchRecord(recordId, { 'Next Follow Up': null }, airtableConfig);
+}
+
+function patchRecord(recordId, fields, airtableConfig) {
     return new Promise((resolve) => {
         const https = require('https');
-        const body = JSON.stringify({ fields: { 'Next Follow Up': null } });
+        const body = JSON.stringify({ fields });
         const opts = {
             hostname: 'api.airtable.com', port: 443,
             path: `/v0/${airtableConfig.baseId}/${airtableConfig.tableId}/${recordId}`,
@@ -179,6 +183,82 @@ ${transcript}
 
 module.exports = { analyzeDonationCall };
 
+// CDR times (start_call / end_call) are Israel local time strings: "YYYY-MM-DD HH:MM:SS".
+function israelTimeToIso(str) {
+    const m = String(str || '').match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+    if (!m) return null;
+    const asUtc = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+    // Offset of Israel at that moment (+2 winter / +3 summer).
+    const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Jerusalem', hour12: false,
+        year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        .formatToParts(new Date(asUtc)).reduce((a, p) => (a[p.type] = p.value, a), {});
+    const shown = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute, +parts.second);
+    return new Date(asUtc - (shown - asUtc)).toISOString();
+}
+
+function callStartedAtIso(callInfo, durationSec) {
+    const fromStart = israelTimeToIso(callInfo?.start_call);
+    if (fromStart) return fromStart;
+    const fromEnd = israelTimeToIso(callInfo?.end_call);
+    if (fromEnd) return new Date(Date.parse(fromEnd) - durationSec * 1000).toISOString();
+    return new Date(Date.now() - durationSec * 1000).toISOString();
+}
+
+// Everything a Maskyoo call needs even when transcription/analysis fails: the authoritative
+// call_status (answer-checker), follow-up cleanup and its dial_log row. Until 2026-11-30 a
+// transcription failure exited before this, so for 5 days (OpenAI credits ran out on 25/11)
+// leads kept "בוצעה שיחה" — hidden from the reps' tables — and no call was counted.
+// opts.checkStatus=false (recovery of an older call of a lead that was dialed again later):
+// the lead's status belongs to its latest call, so only the dial_log row is written.
+async function finalizeMaskyooCall({ uuid, callInfo, recordId, airtableConfig }, opts = {}) {
+    const checkStatus = opts.checkStatus !== false;
+    const durationSec = parseInt(callInfo?.call_duration) || 0;
+    let dialStatus = 'unknown';
+    if (checkStatus && airtableConfig && recordId) {
+        // answer-checker classifies the call in the lead's UUID field. Computer calls never wrote it,
+        // so it held an older call — often a phone-app id Maskyoo doesn't know ("cdr_error" →
+        // status stays unknown). Point it at THIS call first.
+        if (uuid) {
+            const u = await patchRecord(recordId, { UUID: String(uuid) }, airtableConfig);
+            console.log(`🆔 lead UUID → ${uuid}: ${u.ok ? 'OK' : 'FAILED ' + (u.error || u.status)}`);
+        }
+        console.log(`\n📞 Running answer-checker (CDR+VAD) for authoritative call_status...`);
+        const ac = await runAnswerCheck(recordId, airtableConfig);
+        if (ac.ok) {
+            console.log(`📞 answer-checker: ${ac.skipped ? `skipped (${ac.reason})` : `${ac.newStatus} [${ac.method}]`}`);
+        } else {
+            console.log(`📞 answer-checker FAILED: ${ac.error} — call_status left unchanged`);
+        }
+        // נענה → מורידים אותו מרשימת הפולואפים
+        if (ac.ok && ac.newStatus === 'Answered') {
+            const fu = await clearFollowUp(recordId, airtableConfig);
+            console.log(`📅 follow-up removed (answered): ${fu.ok ? 'OK' : 'FAILED ' + (fu.error || fu.status)}`);
+        }
+        if (ac.ok && !ac.skipped) dialStatus = ac.newStatus || 'unknown';
+        else if (ac.ok && ac.reason === 'already_answered') dialStatus = 'Answered';
+        else if (ac.ok && ['Answered', 'No Answer'].includes(ac.previousStatus)) dialStatus = ac.previousStatus;
+    } else if (!checkStatus) {
+        dialStatus = durationSec >= 30 ? 'Answered' : 'No Answer';
+    }
+    // answer-checker נכשל (למשל download_error) אבל ה-CDR מראה שיחה ארוכה — נענתה
+    if (dialStatus === 'unknown' && durationSec >= 30) dialStatus = 'Answered';
+    // dial_log — שורה לכל שיחת Maskyoo (ערוץ הטלפון רושם בעצמו ב-phone-ingest).
+    // ממנה מחושבים "שיחות שנענו" ואחוז ההמרה במסך זמן אמת.
+    await Promise.race([
+        logDial({
+            rep_phone: callInfo?.cdr_ani,
+            donor_phone: callInfo?.user_phone,
+            call_status: dialStatus,
+            duration_seconds: durationSec,
+            maskyoo_uuid: uuid,
+            started_at: callStartedAtIso(callInfo, durationSec),
+        }, (m) => console.log(m)),
+        new Promise(r => setTimeout(r, 6000)),
+    ]);
+    console.log(`🗒️ dial_log: ${dialStatus}`);
+    return dialStatus;
+}
+
 // ─── הפעלה כ-subprocess מ-recording-downloader.js ───────────
 if (require.main === module) {
     console.log('📥 === DONATION ANALYZER STARTED ===');
@@ -195,13 +275,25 @@ if (require.main === module) {
         try {
             const jobData = JSON.parse(inputData);
             const { uuid, callInfo, airtableConfig, recordId, recording } = jobData;
-            console.log(`📋 Processing donation analysis for UUID: ${uuid}`);
+            // Recovery of an older call of a lead that was dialed again later: write only the
+            // transcript history + dial_log, never the lead's Airtable fields or status.
+            const olderCall = !!(jobData.recovery && jobData.recovery.latestForLead === false);
+            const isPhone = !!(callInfo && callInfo.source === 'phone');
+            // Transcription or analysis failed — still give the call its status and dial_log row.
+            const finishWithoutAnalysis = async (why) => {
+                if (!isPhone) {
+                    try { await finalizeMaskyooCall({ uuid, callInfo, recordId, airtableConfig }, { checkStatus: !olderCall }); }
+                    catch (e) { console.error(`❌ finalize after ${why} failed: ${e.message}`); }
+                }
+                process.exit(1);
+            };
+            console.log(`📋 Processing donation analysis for UUID: ${uuid}${olderCall ? ' (recovery: older call)' : ''}`);
 
             // שלב 1: טעינת קובץ
             const audioFilePath = `/var/calls-dialer/recordings/${recording.filename}`;
             if (!fs.existsSync(audioFilePath)) {
                 console.error(`❌ Audio file not found: ${audioFilePath}`);
-                process.exit(1);
+                return finishWithoutAnalysis('missing audio');
             }
             const audioBuffer = fs.readFileSync(audioFilePath);
             console.log(`✅ Loaded ${audioBuffer.length} bytes`);
@@ -211,7 +303,7 @@ if (require.main === module) {
             const transcriptionResult = await transcribeAudioWithWhisper(audioBuffer, recording.filename);
             if (!transcriptionResult.success) {
                 console.error(`❌ Transcription failed: ${transcriptionResult.error}`);
-                process.exit(1);
+                return finishWithoutAnalysis('transcription failure');
             }
             console.log(`✅ Transcript: ${transcriptionResult.transcript.length} chars`);
 
@@ -225,21 +317,24 @@ if (require.main === module) {
             });
             if (!analysisResult.success) {
                 console.error(`❌ Analysis failed: ${analysisResult.error}`);
-                process.exit(1);
+                return finishWithoutAnalysis('analysis failure');
             }
             console.log(`✅ Analysis: decision=${analysisResult.analysis.decision}, amount=${analysisResult.analysis.donation_amount}`);
 
             // שלב 4: שמירה לאיירטייבל
             if (airtableConfig && recordId) {
                 // שמירת תוצאות הניתוח (תמלול/סכום/החלטה) — תמיד, גם אם ה-AI חשב שלא נענה
-                console.log(`\n📋 Saving analysis to Airtable...`);
-                const saveResult = await saveDonationResults({
-                    recordId,
-                    transcript: transcriptionResult.transcript,
-                    analysis: analysisResult.analysis,
-                    airtableConfig
-                });
-                console.log(`📋 Save result: ${saveResult.success ? '✅ SUCCESS' : '❌ FAILED'}`);
+                // (חוץ משחזור של שיחה ישנה של ליד שחויג שוב אחריה — הליד שייך לשיחה האחרונה)
+                if (!olderCall) {
+                    console.log(`\n📋 Saving analysis to Airtable...`);
+                    const saveResult = await saveDonationResults({
+                        recordId,
+                        transcript: transcriptionResult.transcript,
+                        analysis: analysisResult.analysis,
+                        airtableConfig
+                    });
+                    console.log(`📋 Save result: ${saveResult.success ? '✅ SUCCESS' : '❌ FAILED'}`);
+                }
 
                 // היסטוריית תמלולים במסד שלנו — באיירטייבל השיחה הבאה דורסת את התמלול
                 await Promise.race([
@@ -265,41 +360,7 @@ if (require.main === module) {
                     console.log(`📅 follow-up removed (phone answered): ${fu.ok ? 'OK' : 'FAILED ' + (fu.error || fu.status)}`);
                 } else {
                     // call_status נקבע ע"י המתודה האמינה (CDR + VAD) — answer-checker הוא הסמכות, לא שדה ה-AI
-                    console.log(`\n📞 Running answer-checker (CDR+VAD) for authoritative call_status...`);
-                    const ac = await runAnswerCheck(recordId, airtableConfig);
-                    if (ac.ok) {
-                        console.log(`📞 answer-checker: ${ac.skipped ? `skipped (${ac.reason})` : `${ac.newStatus} [${ac.method}]`}`);
-                    } else {
-                        console.log(`📞 answer-checker FAILED: ${ac.error} — call_status left unchanged`);
-                    }
-
-                    // נענה → מורידים אותו מרשימת הפולואפים
-                    if (ac.ok && ac.newStatus === 'Answered') {
-                        const fu = await clearFollowUp(recordId, airtableConfig);
-                        console.log(`📅 follow-up removed (answered): ${fu.ok ? 'OK' : 'FAILED ' + (fu.error || fu.status)}`);
-                    }
-
-                    // dial_log — שורה לכל שיחת Maskyoo (ערוץ הטלפון רושם בעצמו ב-phone-ingest).
-                    // ממנה מחושבים "שיחות שנענו" ואחוז ההמרה במסך זמן אמת.
-                    let dialStatus = 'unknown';
-                    if (ac.ok && !ac.skipped) dialStatus = ac.newStatus || 'unknown';
-                    else if (ac.ok && ac.reason === 'already_answered') dialStatus = 'Answered';
-                    else if (ac.ok && ['Answered', 'No Answer'].includes(ac.previousStatus)) dialStatus = ac.previousStatus;
-                    const durationSec = parseInt(callInfo?.call_duration) || 0;
-                    // answer-checker נכשל (למשל download_error) אבל ה-CDR מראה שיחה ארוכה — נענתה
-                    if (dialStatus === 'unknown' && durationSec >= 30) dialStatus = 'Answered';
-                    await Promise.race([
-                        logDial({
-                            rep_phone: callInfo?.cdr_ani,
-                            donor_phone: callInfo?.user_phone,
-                            call_status: dialStatus,
-                            duration_seconds: durationSec,
-                            maskyoo_uuid: uuid,
-                            started_at: new Date(Date.now() - durationSec * 1000).toISOString(),
-                        }, (m) => console.log(m)),
-                        new Promise(r => setTimeout(r, 6000)),
-                    ]);
-                    console.log(`🗒️ dial_log: ${dialStatus}`);
+                    await finalizeMaskyooCall({ uuid, callInfo, recordId, airtableConfig }, { checkStatus: !olderCall });
                 }
             }
 
