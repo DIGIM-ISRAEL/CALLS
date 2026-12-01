@@ -243,6 +243,23 @@ function formatPhone(phone) {
 }
 
 // ─── לולאת החיוג הראשית ──────────────────────────────────────
+// Same test as isDialablePhone in digim-dialer-pro src/services/leadVisibility.ts (2026-12-01).
+function isDialablePhone(phone) {
+    // first number when the field holds several ("054…\n054-…"); zero-width chars drop out with \D
+    const raw = (String(phone || '').split(/[\n,;/|]/).find(s => /\d/.test(s)) || '').trim()
+    let d = raw.replace(/\D/g, '')
+    if (/^0*972/.test(d)) {
+      d = d.replace(/^0*972/, '')
+      if (d.startsWith('972')) d = d.slice(3)          // "+972972…" typed twice
+      d = '0' + d.replace(/^0+/, '')                   // "+972 0 52…" → 052…
+    } else if (raw.includes('+')) {
+      return false                                     // international ("+1 …", "0+44 …")
+    } else if (/^5\d{8}$/.test(d)) {
+      d = '0' + d
+    }
+    return /^05\d{8}$/.test(d) || /^0[23489]\d{7}$/.test(d) || /^07[2-9]\d{7}$/.test(d) || /^1(800|700|599)\d{6}$/.test(d)
+}
+
 function isInternationalPhone(raw) {
     const c = String(raw || '').replace(/\D/g, '');
     if (!c) return false;
@@ -277,8 +294,8 @@ async function dialingLoop() {
         const phoneNumber = formatPhone(fields.phone_number);
         const phoneMyUser = formatPhone(fields.phone_my_user);
 
-        if (isInternationalPhone(fields.phone_number)) {
-            addLog(`🌍 דילוג — מספר חו"ל (${recordId})`);
+        if (isInternationalPhone(fields.phone_number) || !isDialablePhone(fields.phone_number)) {
+            addLog(`🚫 דילוג — מספר לא תקין / חו"ל (${recordId})`);
             dialerState.stats.skipped++;
             continue;
         }
