@@ -93,7 +93,7 @@ let cfg, pick = { persona: null, engine: 'chain_openai' };
 let S = null; // current call state
 
 async function init() {
-  cfg = await (await fetch('/api/config')).json();
+  cfg = await (await fetch('api/config')).json();
   $('personas').innerHTML = cfg.institutions.dimona.map((p) =>
     `<div class="card pick" data-p="${p.id}"><span class="lvl">${p.level}</span><b>${p.name}</b><small>${p.summary}</small></div>`).join('');
   $('engines').innerHTML = ENGINES.map((e) => {
@@ -138,7 +138,7 @@ async function start() {
 async function startChain(tts) {
   $('done').style.display = '';
   setStatus('מצלצל…');
-  const r = await fetch('/api/start', { method: 'POST', body: JSON.stringify({ inst: 'dimona', persona: pick.persona, engine: 'chain', tts }) });
+  const r = await fetch('api/start', { method: 'POST', body: JSON.stringify({ inst: 'dimona', persona: pick.persona, engine: 'chain', tts }) });
   const j = await r.json(); if (!r.ok) throw new Error(j.error);
   S.id = j.id; $('who').textContent = `${j.persona.name} · ${j.persona.level}`;
   await donorSays(j);
@@ -171,7 +171,7 @@ function listen() {
     const blob = new Blob(chunks, { type: mime.split(';')[0] });
     const pending = bubble('rep', '…');
     try {
-      const r = await fetch(`/api/turn?id=${S.id}&sec=${sec.toFixed(1)}`, { method: 'POST', headers: { 'Content-Type': blob.type }, body: blob });
+      const r = await fetch(`api/turn?id=${S.id}&sec=${sec.toFixed(1)}`, { method: 'POST', headers: { 'Content-Type': blob.type }, body: blob });
       const j = await r.json(); if (!r.ok) throw new Error(j.error);
       pending.textContent = j.heard || '[לא נשמע]';
       await donorSays(j);
@@ -191,7 +191,7 @@ function listen() {
 // ---------- realtime engine ----------
 async function startRealtime() {
   setStatus('מתחבר…');
-  const r = await fetch('/api/start', { method: 'POST', body: JSON.stringify({ inst: 'dimona', persona: pick.persona, engine: 'realtime' }) });
+  const r = await fetch('api/start', { method: 'POST', body: JSON.stringify({ inst: 'dimona', persona: pick.persona, engine: 'realtime' }) });
   const j = await r.json(); if (!r.ok) throw new Error(j.error);
   S.id = j.id; $('who').textContent = `${j.persona.name} · ${j.persona.level} · ${j.model}`;
   const pc = new RTCPeerConnection(); S.pc = pc;
@@ -234,7 +234,7 @@ async function finish() {
   S.mic.stream.getTracks().forEach((t) => t.stop()); S.mic.ctx.close();
   setStatus('בודק את השיחה…'); $('done').style.display = 'none'; $('hang').disabled = true;
   try {
-    const r = await fetch('/api/score', { method: 'POST', body: JSON.stringify({ id: S.id, transcript, rt_sec: S.pc ? rtSec : 0 }) });
+    const r = await fetch('api/score', { method: 'POST', body: JSON.stringify({ id: S.id, transcript, rt_sec: S.pc ? rtSec : 0 }) });
     const j = await r.json(); if (!r.ok) throw new Error(j.error);
     showResult(j, rtSec);
   } catch (e) { $('callErr').textContent = 'שגיאה בציון: ' + e.message; $('hang').disabled = false; }
