@@ -142,20 +142,42 @@ ${data.principles}
 ## דוגמאות למשפטים של טלפניות שהביאו תרומה
 ${(data.rep_lines || []).slice(0, 15).map((l) => '- ' + l).join('\n')}
 
-החזר JSON בלבד, בלי טקסט מסביב, במבנה:
-{"score": 0-100, "outcome": "תרם|קבע חזרה|לא תרם", "amount": "סכום ואמצעי אם תרם, אחרת ריק",
- "summary": "משפט אחד",
- "principles": [{"name": "שם העיקרון בקצרה", "status": "ok|partial|missed|na", "note": "משפט קצר עם ציטוט מהשיחה אם יש"}],
- "strengths": ["..."], "improvements": [{"what": "...", "try_saying": "משפט מדויק שאפשר להגיד בפעם הבאה"}]}
-תן 6 עד 8 עקרונות לפי הפלייבוק, ו-2 עד 3 שיפורים.`;
+הנציג יכול להיות גבר או אישה: פנה אליו לפי מה שעולה מהשיחה (איך הציג את עצמו), ואם לא ברור, בלשון ניטרלית.
+החזר JSON לפי הסכמה. תן 6 עד 8 עקרונות לפי הפלייבוק, ו-2 עד 3 שיפורים.`;
+
+// Structured output (output_config.format): the API guarantees JSON that matches this schema,
+// so Hebrew quotes inside the feedback can't break parsing.
+const REPORT_SCHEMA = {
+    type: 'object', additionalProperties: false,
+    required: ['score', 'outcome', 'amount', 'summary', 'principles', 'strengths', 'improvements'],
+    properties: {
+      score: { type: 'integer', description: '0 עד 100' },
+      outcome: { type: 'string', enum: ['תרם', 'קבע חזרה', 'לא תרם'] },
+      amount: { type: 'string', description: 'סכום ואמצעי אם תרם, אחרת ריק' },
+      summary: { type: 'string' },
+      principles: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['name', 'status', 'note'], properties: {
+        name: { type: 'string' }, status: { type: 'string', enum: ['ok', 'partial', 'missed', 'na'] }, note: { type: 'string' } } } },
+      strengths: { type: 'array', items: { type: 'string' } },
+      improvements: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['what', 'try_saying'], properties: {
+        what: { type: 'string' }, try_saying: { type: 'string' } } } },
+    },
+};
 
 async function score(s, transcriptOverride) {
   const lines = transcriptOverride || s.history;
   const transcript = lines.map((h) => `${h.role === 'rep' ? 'טלפנית' : 'תורם'}: ${h.text}`).join('\n');
-  const { text, usage } = await claude(MODELS.score, SCORE_SYSTEM(DATA[s.inst]), [{ role: 'user', content: `התמלול:\n${transcript}` }], 2000);
-  s.usage.score_in = usage.input_tokens; s.usage.score_out = usage.output_tokens;
-  const m = text.match(/\{[\s\S]*\}/);
-  return JSON.parse(m ? m[0] : text);
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': ANTHROPIC_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: MODELS.score, max_tokens: 3000, system: SCORE_SYSTEM(DATA[s.inst]),
+      output_config: { format: { type: 'json_schema', schema: REPORT_SCHEMA } },
+      messages: [{ role: 'user', content: `התמלול:\n${transcript}` }] }),
+  });
+  if (!r.ok) throw new Error(`claude ${r.status} ${(await r.text()).slice(0, 300)}`);
+  const j = await r.json();
+  s.usage.score_in = j.usage?.input_tokens; s.usage.score_out = j.usage?.output_tokens;
+  const text = (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
+  return JSON.parse(text);
 }
 
 // Rough per-session cost in USD, from public price lists (Dec 2026); prototype estimate only.
@@ -273,7 +295,8 @@ ${ELEVEN_KEY ? '' : '<input id="k" type="password" autocomplete="off" placeholde
       if (Array.isArray(b.transcript)) s.history = b.transcript.filter((h) => h && h.text);
       if (b.rt_sec) s.usage.rt_sec = Number(b.rt_sec);
       if (s.history.filter((h) => h.role === 'rep').length === 0) return json(res, 400, { error: 'אין מה לבדוק: לא נאמר כלום בשיחה' });
-      const result = await score(s);
+      let result;
+      try { result = await score(s); } catch (e) { saveSession(b.id, s, { error: e.message }); throw e; }
       const cost = costEstimate(s);
       saveSession(b.id, s, result);
       return json(res, 200, { result, cost, usage: s.usage });
