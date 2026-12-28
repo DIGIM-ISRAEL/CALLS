@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>מאמן התרמה · אב טיפוס</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d2330; --mut:#6b7280; --line:#e5e7eb; --acc:#2563eb; --ok:#16a34a; --mid:#d97706; --bad:#dc2626; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, "Segoe UI", Arial, sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 60px; }
+  h1 { font-size: 22px; margin: 0 0 4px; } h2 { font-size: 17px; margin: 22px 0 10px; }
+  .sub { color: var(--mut); margin: 0 0 18px; font-size: 14px; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(230px,1fr)); gap:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; }
+  .pick { cursor:pointer; transition: border-color .15s; } .pick:hover { border-color:#c7d2fe; }
+  .pick.sel { border-color: var(--acc); box-shadow: 0 0 0 2px #dbeafe; }
+  .lvl { font-size:12px; padding:2px 8px; border-radius:99px; background:#eef2ff; color:#3730a3; }
+  .pick b { display:block; margin:8px 0 4px; } .pick small { color:var(--mut); }
+  .pick.dis { opacity:.45; cursor:not-allowed; }
+  button { font: inherit; border:0; border-radius:10px; padding:11px 18px; cursor:pointer; background:var(--acc); color:#fff; }
+  button.sec { background:#e5e7eb; color:var(--ink); } button.red { background: var(--bad); }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  #call { display:none; } #result { display:none; }
+  .status { font-size:18px; font-weight:600; } .timer { color:var(--mut); font-variant-numeric: tabular-nums; }
+  .meter { height:8px; width:160px; background:#e5e7eb; border-radius:99px; overflow:hidden; } .meter i { display:block; height:100%; width:0; background:var(--ok); transition: width .08s; }
+  .log { margin-top:14px; display:flex; flex-direction:column; gap:8px; max-height: 52vh; overflow:auto; padding:4px; }
+  .b { max-width: 78%; padding: 9px 12px; border-radius: 12px; line-height:1.45; font-size:15px; }
+  .b.rep { align-self:flex-start; background:#dbeafe; } .b.donor { align-self:flex-end; background:#fff; border:1px solid var(--line); }
+  .b .ms { display:block; font-size:11px; color:var(--mut); margin-top:3px; }
+  .score { font-size: 44px; font-weight: 700; } .pill { padding:3px 10px; border-radius:99px; font-size:13px; background:#f3f4f6; }
+  table { width:100%; border-collapse: collapse; font-size:14px; } td { padding:7px 6px; border-top:1px solid var(--line); vertical-align:top; }
+  .st { white-space:nowrap; font-weight:600; } .ok{color:var(--ok)} .partial{color:var(--mid)} .missed{color:var(--bad)} .na{color:var(--mut)}
+  .try { background:#f0fdf4; border-right:3px solid var(--ok); padding:6px 10px; margin-top:4px; border-radius:6px; }
+  .note { font-size:13px; color:var(--mut); } .err { color: var(--bad); white-space: pre-wrap; }
+  ul { margin: 6px 0; padding-inline-start: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <section id="setup">
+    <h1>מאמן התרמה · ישיבת דימונה</h1>
+    <p class="sub">אב טיפוס. התורם בנוי מהפלייבוק של דימונה ומהתנגדויות אמיתיות משיחות. מדברים בקול, כמו בשיחה אמיתית, ובסוף מקבלים ציון.</p>
+    <h2>1. בחרי תורם</h2>
+    <div class="grid" id="personas"></div>
+    <h2>2. בחרי מנוע (להשוואה)</h2>
+    <div class="grid" id="engines"></div>
+    <div class="row" style="margin-top:18px"><button id="go" disabled>התחילי שיחה</button><span class="note">צריך לאשר גישה למיקרופון. עדיף עם אוזניות.</span></div>
+    <p id="setupErr" class="err"></p>
+  </section>
+
+  <section id="call" class="card">
+    <div class="row" style="justify-content:space-between">
+      <div><div class="status" id="status">מתחבר…</div><div class="note" id="who"></div></div>
+      <div class="row"><div class="meter"><i id="lvl"></i></div><span class="timer" id="timer">0:00</span></div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button class="sec" id="done" style="display:none">סיימתי לדבר</button>
+      <button class="red" id="hang">סיום שיחה וציון</button>
+    </div>
+    <div class="log" id="log"></div>
+    <p id="callErr" class="err"></p>
+  </section>
+
+  <section id="result">
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div><div class="score" id="rScore"></div><div id="rSummary"></div></div>
+        <div style="text-align:left"><div class="pill" id="rOutcome"></div><div class="note" id="rAmount" style="margin-top:6px"></div></div>
+      </div>
+    </div>
+    <h2>עקרונות הפלייבוק</h2>
+    <div class="card"><table id="rPrinciples"></table></div>
+    <div class="grid" style="margin-top:12px">
+      <div class="card"><b>מה עבד</b><ul id="rStrengths"></ul></div>
+      <div class="card"><b>מה לשפר</b><div id="rImprove"></div></div>
+    </div>
+    <h2>נתונים טכניים (להשוואת מנועים)</h2>
+    <div class="card note" id="rTech"></div>
+    <div class="row" style="margin-top:16px"><button id="again">שיחה נוספת</button></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const ENGINES = [
+  { id: 'chain_openai', name: 'שרשרת · קול OpenAI', desc: 'תמלול ← Claude Haiku ← קול OpenAI. תור-תור, בלי קטיעות.' },
+  { id: 'chain_elevenlabs', name: 'שרשרת · קול ElevenLabs', desc: 'אותו דבר, עם הקול של ElevenLabs (v3).' },
+  { id: 'realtime', name: 'Realtime · OpenAI', desc: 'מודל קולי אחד, מהיר וטבעי. אפשר לקטוע אותו.' },
+];
+let cfg, pick = { persona: null, engine: 'chain_openai' };
+let S = null; // current call state
+
+async function init() {
+  cfg = await (await fetch('/api/config')).json();
+  $('personas').innerHTML = cfg.institutions.dimona.map((p) =>
+    `<div class="card pick" data-p="${p.id}"><span class="lvl">${p.level}</span><b>${p.name}</b><small>${p.summary}</small></div>`).join('');
+  $('engines').innerHTML = ENGINES.map((e) => {
+    const on = cfg.engines[e.id];
+    return `<div class="card pick ${on ? '' : 'dis'} ${e.id === pick.engine ? 'sel' : ''}" data-e="${e.id}"><b>${e.name}</b><small>${e.desc}${on ? '' : '<br>לא זמין: חסר מפתח ElevenLabs בשרת'}</small></div>`;
+  }).join('');
+  document.querySelectorAll('[data-p]').forEach((el) => el.onclick = () => { pick.persona = el.dataset.p; mark('[data-p]', el); });
+  document.querySelectorAll('[data-e]').forEach((el) => el.onclick = () => { if (el.classList.contains('dis')) return; pick.engine = el.dataset.e; mark('[data-e]', el); });
+}
+function mark(sel, el) { document.querySelectorAll(sel).forEach((x) => x.classList.remove('sel')); el.classList.add('sel'); $('go').disabled = !pick.persona; }
+
+function bubble(role, text, ms) {
+  const d = document.createElement('div'); d.className = 'b ' + role;
+  d.textContent = text; if (ms) { const m = document.createElement('span'); m.className = 'ms'; m.textContent = ms; d.appendChild(m); }
+  $('log').appendChild(d); $('log').scrollTop = 1e9; return d;
+}
+const setStatus = (t) => $('status').textContent = t;
+function fmt(s) { return Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
+
+// ---------- mic + level meter ----------
+async function openMic() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  const ctx = new AudioContext(); const src = ctx.createMediaStreamSource(stream);
+  const an = ctx.createAnalyser(); an.fftSize = 1024; src.connect(an);
+  const buf = new Float32Array(an.fftSize);
+  const level = () => { an.getFloatTimeDomainData(buf); let s = 0; for (const v of buf) s += v * v; return Math.sqrt(s / buf.length); };
+  return { stream, ctx, level };
+}
+
+async function start() {
+  $('setupErr').textContent = '';
+  try {
+    const mic = await openMic();
+    S = { mic, engine: pick.engine, t0: Date.now(), turns: [], stopped: false, latencies: [] };
+    $('setup').style.display = 'none'; $('call').style.display = 'block'; $('log').innerHTML = ''; $('callErr').textContent = '';
+    S.tick = setInterval(() => { $('timer').textContent = fmt((Date.now() - S.t0) / 1000); $('lvl').style.width = Math.min(100, S.mic.level() * 900) + '%'; }, 100);
+    if (pick.engine === 'realtime') await startRealtime(); else await startChain(pick.engine === 'chain_elevenlabs' ? 'elevenlabs' : 'openai');
+  } catch (e) { $('setupErr').textContent = 'שגיאה: ' + e.message; }
+}
+
+// ---------- chain engine ----------
+async function startChain(tts) {
+  $('done').style.display = '';
+  setStatus('מצלצל…');
+  const r = await fetch('/api/start', { method: 'POST', body: JSON.stringify({ inst: 'dimona', persona: pick.persona, engine: 'chain', tts }) });
+  const j = await r.json(); if (!r.ok) throw new Error(j.error);
+  S.id = j.id; $('who').textContent = `${j.persona.name} · ${j.persona.level}`;
+  await donorSays(j);
+}
+async function donorSays(j) {
+  bubble('donor', j.reply, j.ms ? `תמלול ${j.ms.stt ?? '-'} · מודל ${j.ms.llm} · קול ${j.ms.tts} מ״ש` : '');
+  if (j.ms && j.ms.stt != null) S.latencies.push(j.ms.stt + j.ms.llm + j.ms.tts);
+  setStatus('התורם מדבר…');
+  if (j.audio) await play(j.audio);
+  if (j.ended || S.stopped) return finish();
+  listen();
+}
+function play(b64) {
+  return new Promise((ok) => { const a = new Audio('data:audio/mpeg;base64,' + b64); S.audio = a; a.onended = ok; a.onerror = ok; a.play().catch(ok); });
+}
+function listen() {
+  if (S.stopped) return;
+  setStatus('מקשיב לך… דברי');
+  const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/mp4';
+  const rec = new MediaRecorder(S.mic.stream, { mimeType: mime }); const chunks = [];
+  rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+  const tStart = Date.now(); let floor = 0, n = 0, spoke = false, loudMs = 0, quietMs = 0, last = Date.now();
+  S.forceStop = () => rec.state === 'recording' && rec.stop();
+  rec.onstop = async () => {
+    clearInterval(vad); S.forceStop = null;
+    if (S.stopped) return;
+    const sec = (Date.now() - tStart) / 1000;
+    if (!spoke && sec < 1.5) return listen();
+    setStatus('התורם חושב…');
+    const blob = new Blob(chunks, { type: mime.split(';')[0] });
+    const pending = bubble('rep', '…');
+    try {
+      const r = await fetch(`/api/turn?id=${S.id}&sec=${sec.toFixed(1)}`, { method: 'POST', headers: { 'Content-Type': blob.type }, body: blob });
+      const j = await r.json(); if (!r.ok) throw new Error(j.error);
+      pending.textContent = j.heard || '[לא נשמע]';
+      await donorSays(j);
+    } catch (e) { $('callErr').textContent = 'שגיאה: ' + e.message; listen(); }
+  };
+  rec.start(250);
+  const vad = setInterval(() => {
+    const now = Date.now(), dt = now - last; last = now; const lv = S.mic.level();
+    if (now - tStart < 400) { floor += lv; n++; return; }
+    const thr = Math.max(0.015, (floor / Math.max(n, 1)) * 3);
+    if (lv > thr) { loudMs += dt; quietMs = 0; if (loudMs > 180) spoke = true; } else { quietMs += dt; loudMs = Math.max(0, loudMs - dt); }
+    if (spoke && quietMs > 1100) rec.stop();
+    if (now - tStart > 45000) rec.stop();
+  }, 50);
+}
+
+// ---------- realtime engine ----------
+async function startRealtime() {
+  setStatus('מתחבר…');
+  const r = await fetch('/api/start', { method: 'POST', body: JSON.stringify({ inst: 'dimona', persona: pick.persona, engine: 'realtime' }) });
+  const j = await r.json(); if (!r.ok) throw new Error(j.error);
+  S.id = j.id; $('who').textContent = `${j.persona.name} · ${j.persona.level} · ${j.model}`;
+  const pc = new RTCPeerConnection(); S.pc = pc;
+  const audio = new Audio(); audio.autoplay = true; S.rtAudio = audio;
+  pc.ontrack = (e) => { audio.srcObject = e.streams[0]; };
+  pc.addTrack(S.mic.stream.getAudioTracks()[0], S.mic.stream);
+  const dc = pc.createDataChannel('oai-events'); S.dc = dc;
+  S.items = new Map(); S.order = [];
+  dc.onopen = () => { setStatus('בשיחה'); dc.send(JSON.stringify({ type: 'response.create' })); };
+  dc.onmessage = (m) => onRtEvent(JSON.parse(m.data));
+  const offer = await pc.createOffer(); await pc.setLocalDescription(offer);
+  const ans = await fetch(`https://api.openai.com/v1/realtime/calls?model=${encodeURIComponent(j.model)}`, {
+    method: 'POST', body: offer.sdp, headers: { Authorization: `Bearer ${j.ephemeral}`, 'Content-Type': 'application/sdp' } });
+  if (!ans.ok) throw new Error('realtime connect ' + ans.status + ' ' + (await ans.text()).slice(0, 200));
+  await pc.setRemoteDescription({ type: 'answer', sdp: await ans.text() });
+}
+function rtItem(id, role) {
+  if (!S.items.has(id)) { S.items.set(id, { role, text: '', el: bubble(role, '…') }); S.order.push(id); }
+  return S.items.get(id);
+}
+function onRtEvent(ev) {
+  if ((ev.type === 'conversation.item.added' || ev.type === 'conversation.item.created') && ev.item && ev.item.type === 'message') {
+    rtItem(ev.item.id, ev.item.role === 'user' ? 'rep' : 'donor');
+  } else if (ev.type === 'conversation.item.input_audio_transcription.completed') {
+    const it = rtItem(ev.item_id, 'rep'); it.text = (ev.transcript || '').trim(); it.el.textContent = it.text || '[לא נשמע]';
+  } else if (ev.type === 'response.output_audio_transcript.done' || ev.type === 'response.audio_transcript.done') {
+    const it = rtItem(ev.item_id, 'donor'); it.text = (ev.transcript || '').trim(); it.el.textContent = it.text;
+  } else if (ev.type === 'input_audio_buffer.speech_started') { setStatus('מקשיב לך…');
+  } else if (ev.type === 'response.created') { setStatus('התורם מדבר…');
+  } else if (ev.type === 'error') { $('callErr').textContent = 'שגיאה: ' + JSON.stringify(ev.error || ev).slice(0, 300); }
+}
+
+// ---------- finish + score ----------
+async function finish() {
+  if (S.finishing) return; S.finishing = true; S.stopped = true;
+  clearInterval(S.tick); if (S.audio) S.audio.pause(); if (S.forceStop) S.forceStop();
+  const rtSec = (Date.now() - S.t0) / 1000;
+  let transcript;
+  if (S.pc) { transcript = S.order.map((id) => S.items.get(id)).filter((x) => x.text).map((x) => ({ role: x.role, text: x.text })); S.pc.close(); }
+  S.mic.stream.getTracks().forEach((t) => t.stop()); S.mic.ctx.close();
+  setStatus('בודק את השיחה…'); $('done').style.display = 'none'; $('hang').disabled = true;
+  try {
+    const r = await fetch('/api/score', { method: 'POST', body: JSON.stringify({ id: S.id, transcript, rt_sec: S.pc ? rtSec : 0 }) });
+    const j = await r.json(); if (!r.ok) throw new Error(j.error);
+    showResult(j, rtSec);
+  } catch (e) { $('callErr').textContent = 'שגיאה בציון: ' + e.message; $('hang').disabled = false; }
+}
+function showResult(j, sec) {
+  const x = j.result; $('call').style.display = 'none'; $('result').style.display = 'block';
+  $('rScore').textContent = x.score + '/100'; $('rSummary').textContent = x.summary || '';
+  $('rOutcome').textContent = x.outcome || ''; $('rAmount').textContent = x.amount || '';
+  const ST = { ok: '✓ בוצע', partial: '◐ חלקי', missed: '✗ חסר', na: '– לא רלוונטי' };
+  $('rPrinciples').innerHTML = (x.principles || []).map((p) => `<tr><td class="st ${p.status}">${ST[p.status] || p.status}</td><td><b>${esc(p.name)}</b><div class="note">${esc(p.note || '')}</div></td></tr>`).join('');
+  $('rStrengths').innerHTML = (x.strengths || []).map((s) => `<li>${esc(s)}</li>`).join('');
+  $('rImprove').innerHTML = (x.improvements || []).map((i) => `<div style="margin:8px 0">${esc(i.what)}<div class="try">נסי: "${esc(i.try_saying)}"</div></div>`).join('');
+  const avg = S.latencies.length ? Math.round(S.latencies.reduce((a, b) => a + b, 0) / S.latencies.length) : null;
+  $('rTech').innerHTML = `מנוע: ${S.engine} · משך: ${fmt(sec)} · ${avg ? `זמן תגובה ממוצע אחרי שסיימת לדבר: ${(avg / 1000).toFixed(1)} שנ׳ (בלי זיהוי השתיקה) · ` : ''}עלות משוערת לשיחה: $${j.cost.total} (${Object.entries(j.cost).filter(([k, v]) => k !== 'total' && v).map(([k, v]) => `${k} $${v}`).join(', ')})`;
+}
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+$('go').onclick = start;
+$('done').onclick = () => S && S.forceStop && S.forceStop();
+$('hang').onclick = () => S && finish();
+$('again').onclick = () => { $('result').style.display = 'none'; $('setup').style.display = 'block'; $('hang').disabled = false; };
+init();
+</script>
+</body>
+</html>

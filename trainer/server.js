@@ -1,0 +1,237 @@
+// AI donor trainer — prototype. A rep practises a solicitation call against an AI donor built
+// from the institution's playbook and real call transcripts, then gets a score.
+//
+// Two engines, to compare quality / latency / cost:
+//   chain    : browser records a turn -> OpenAI transcribe (he) -> Claude Haiku (donor) -> TTS
+//              (OpenAI gpt-4o-mini-tts, or ElevenLabs v3 when /var/calls-trainer/.elevenlabs-key exists)
+//   realtime : browser <-> OpenAI Realtime over WebRTC (speech-to-speech); server only mints a short-lived key
+// Scoring (both): Claude Sonnet reads the transcript against the playbook principles.
+//
+// Listens on 127.0.0.1 only (reach it through an SSH tunnel). Keys are read from root-only files, never logged.
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { PERSONAS, personaPrompt } = require('./personas');
+
+const PORT = Number(process.env.TRAINER_PORT || 3030);
+const DIR = __dirname;
+const readFile = (p) => { try { return fs.readFileSync(p, 'utf8').trim(); } catch { return ''; } };
+const envLine = (file, name) => (readFile(file).split('\n').find((l) => l.startsWith(name + '=')) || '').slice(name.length + 1).trim();
+
+const OPENAI_KEY = process.env.OPENAI_API_KEY || readFile('/var/calls-dialer/.openai-key');
+const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || envLine('/var/digim-selfhost/functions/.env', 'ANTHROPIC_API_KEY');
+const ELEVEN_KEY = readFile(path.join(DIR, '.elevenlabs-key'));
+const ELEVEN_VOICES = (() => { try { return JSON.parse(readFile(path.join(DIR, 'elevenlabs-voices.json'))); } catch { return {}; } })();
+
+const MODELS = {
+  stt: 'gpt-4o-transcribe',
+  donor: 'claude-haiku-5-5',
+  score: 'claude-sonnet-5-6',
+  tts: 'gpt-4o-mini-tts',
+  realtime: process.env.REALTIME_MODEL || 'gpt-realtime-2',
+};
+const DATA = {};
+for (const inst of Object.keys(PERSONAS)) DATA[inst] = JSON.parse(readFile(path.join(DIR, 'data', `${inst}.json`)) || '{}');
+
+const sessions = new Map(); // id -> { inst, persona, engine, tts, history:[{role,text}], usage, started }
+
+const json = (res, code, body) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(body)); };
+const readBody = (req, limit = 15e6) => new Promise((ok, bad) => {
+  const chunks = []; let n = 0;
+  req.on('data', (c) => { n += c.length; if (n > limit) { bad(new Error('too big')); req.destroy(); } else chunks.push(c); });
+  req.on('end', () => ok(Buffer.concat(chunks))); req.on('error', bad);
+});
+const findPersona = (inst, id) => (PERSONAS[inst] || []).find((p) => p.id === id);
+
+async function transcribe(buf, mime) {
+  const fd = new FormData();
+  const type = (mime || 'audio/webm').split(';')[0].trim();
+  const ext = { 'audio/mpeg': 'mp3', 'audio/mp4': 'mp4', 'audio/ogg': 'ogg', 'audio/wav': 'wav', 'audio/webm': 'webm' }[type] || 'webm';
+  fd.append('file', new Blob([buf], { type }), `turn.${ext}`);
+  fd.append('model', MODELS.stt);
+  fd.append('language', 'he');
+  fd.append('prompt', 'שיחת התרמה בטלפון. ישיבה, דימונה, הרב טורג\'מן, הוראת קבע, שעת לימוד, אברכים, קישור, וואטסאפ, ביט.');
+  const r = await fetch('https://api.openai.com/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${OPENAI_KEY}` }, body: fd });
+  if (!r.ok) throw new Error(`stt ${r.status} ${(await r.text()).slice(0, 200)}`);
+  return ((await r.json()).text || '').trim();
+}
+
+async function claude(model, system, messages, maxTokens) {
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': ANTHROPIC_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    body: JSON.stringify({ model, max_tokens: maxTokens, system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }], messages }),
+  });
+  if (!r.ok) throw new Error(`claude ${r.status} ${(await r.text()).slice(0, 300)}`);
+  const j = await r.json();
+  return { text: j.content.filter((c) => c.type === 'text').map((c) => c.text).join('').trim(), usage: j.usage || {} };
+}
+
+async function tts(text, persona, provider) {
+  if (provider === 'elevenlabs') {
+    if (!ELEVEN_KEY) throw new Error('no elevenlabs key');
+    const voice = ELEVEN_VOICES[persona.gender] || ELEVEN_VOICES.default;
+    if (!voice) throw new Error('no elevenlabs voice configured');
+    const r = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voice}?output_format=mp3_44100_64`, {
+      method: 'POST', headers: { 'xi-api-key': ELEVEN_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ text, model_id: 'eleven_v3', language_code: 'he' }),
+    });
+    if (!r.ok) throw new Error(`eleven ${r.status} ${(await r.text()).slice(0, 200)}`);
+    return Buffer.from(await r.arrayBuffer());
+  }
+  const r = await fetch('https://api.openai.com/v1/audio/speech', {
+    method: 'POST', headers: { Authorization: `Bearer ${OPENAI_KEY}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: MODELS.tts, voice: persona.voice, input: text, response_format: 'mp3',
+      instructions: 'דבר בעברית ישראלית טבעית ושוטפת, במבטא ישראלי, כמו אדם רגיל בשיחת טלפון. בלי מבטא זר.',
+    }),
+  });
+  if (!r.ok) throw new Error(`tts ${r.status} ${(await r.text()).slice(0, 200)}`);
+  return Buffer.from(await r.arrayBuffer());
+}
+
+function donorMessages(s) {
+  // Claude needs the first message to be the user's. The donor "answers the phone" first.
+  const msgs = [{ role: 'user', content: '[הטלפון מצלצל ואתה עונה]' }];
+  for (const h of s.history) msgs.push({ role: h.role === 'rep' ? 'user' : 'assistant', content: h.text || '...' });
+  return msgs;
+}
+
+async function donorReply(s) {
+  const p = findPersona(s.inst, s.persona);
+  const t0 = Date.now();
+  const { text, usage } = await claude(MODELS.donor, personaPrompt(s.inst, DATA[s.inst], p), donorMessages(s), 300);
+  s.usage.llm_in += (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0);
+  s.usage.llm_out += usage.output_tokens || 0;
+  const ended = text.includes('<<END>>') && s.history.length > 0;
+  let clean = text.replace(/<<END>>/g, '').trim();
+  if (!clean && s.history.length === 0) clean = p.id === 'yossi' ? 'כן, מי זה?' : 'הלו?';
+  s.history.push({ role: 'donor', text: clean });
+  const llmMs = Date.now() - t0;
+  const t1 = Date.now();
+  const audio = clean ? await tts(clean, p, s.tts) : Buffer.alloc(0);
+  s.usage.tts_chars += clean.length;
+  return { reply: clean, ended, audio: audio.toString('base64'), ms: { llm: llmMs, tts: Date.now() - t1 } };
+}
+
+const SCORE_SYSTEM = (data) => `אתה מאמן טלפניות התרמה. תקבל תמלול של שיחת אימון בין טלפנית לבין תורם מדומה, ואת עקרונות הפלייבוק של המוסד (מבוססים על ניתוח אלפי שיחות אמיתיות).
+תן ציון ומשוב בעברית, ענייני וקצר, כמו מאמן טוב: קודם מה עבד, אחר כך מה לשפר, ותמיד עם משפט חלופי קונקרטי.
+
+## עקרונות הפלייבוק
+${data.principles}
+
+## דוגמאות למשפטים של טלפניות שהביאו תרומה
+${(data.rep_lines || []).slice(0, 15).map((l) => '- ' + l).join('\n')}
+
+החזר JSON בלבד, בלי טקסט מסביב, במבנה:
+{"score": 0-100, "outcome": "תרם|קבע חזרה|לא תרם", "amount": "סכום ואמצעי אם תרם, אחרת ריק",
+ "summary": "משפט אחד",
+ "principles": [{"name": "שם העיקרון בקצרה", "status": "ok|partial|missed|na", "note": "משפט קצר עם ציטוט מהשיחה אם יש"}],
+ "strengths": ["..."], "improvements": [{"what": "...", "try_saying": "משפט מדויק שאפשר להגיד בפעם הבאה"}]}
+תן 6 עד 8 עקרונות לפי הפלייבוק, ו-2 עד 3 שיפורים.`;
+
+async function score(s, transcriptOverride) {
+  const lines = transcriptOverride || s.history;
+  const transcript = lines.map((h) => `${h.role === 'rep' ? 'טלפנית' : 'תורם'}: ${h.text}`).join('\n');
+  const { text, usage } = await claude(MODELS.score, SCORE_SYSTEM(DATA[s.inst]), [{ role: 'user', content: `התמלול:\n${transcript}` }], 2000);
+  s.usage.score_in = usage.input_tokens; s.usage.score_out = usage.output_tokens;
+  const m = text.match(/\{[\s\S]*\}/);
+  return JSON.parse(m ? m[0] : text);
+}
+
+// Rough per-session cost in USD, from public price lists (Dec 2026); prototype estimate only.
+function costEstimate(s) {
+  const u = s.usage;
+  const c = {
+    stt: (u.stt_sec / 60) * 0.006,
+    donor_llm: (u.llm_in * 0.10 + u.llm_out * 0.50) / 1e6,
+    tts: s.tts === 'elevenlabs' ? (u.tts_chars / 1000) * 0.10 : (u.tts_chars / 1000) * 0.02,
+    score: ((u.score_in || 0) * 3 + (u.score_out || 0) * 15) / 1e6,
+    realtime: (u.rt_sec / 60) * 0.10,
+  };
+  c.total = Object.values(c).reduce((a, b) => a + b, 0);
+  for (const k of Object.keys(c)) c[k] = Math.round(c[k] * 10000) / 10000;
+  return c;
+}
+
+function saveSession(id, s, result) {
+  try {
+    fs.mkdirSync(path.join(DIR, 'sessions'), { recursive: true });
+    fs.writeFileSync(path.join(DIR, 'sessions', `${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}_${id.slice(0, 6)}.json`),
+      JSON.stringify({ ...s, result, cost: costEstimate(s) }, null, 1));
+  } catch (e) { console.error('save failed', e.message); }
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  try {
+    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(fs.readFileSync(path.join(DIR, 'public', 'index.html')));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/config') {
+      return json(res, 200, {
+        institutions: Object.fromEntries(Object.entries(PERSONAS).map(([k, ps]) => [k, ps.map(({ id, level, name, summary }) => ({ id, level, name, summary }))])),
+        engines: { chain_openai: true, chain_elevenlabs: !!(ELEVEN_KEY && (ELEVEN_VOICES.default || ELEVEN_VOICES.m)), realtime: !!OPENAI_KEY },
+        models: MODELS,
+      });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/start') {
+      const b = JSON.parse((await readBody(req)).toString() || '{}');
+      const p = findPersona(b.inst, b.persona);
+      if (!p) return json(res, 400, { error: 'unknown persona' });
+      const id = crypto.randomUUID();
+      const s = { inst: b.inst, persona: p.id, engine: b.engine || 'chain', tts: b.tts === 'elevenlabs' ? 'elevenlabs' : 'openai',
+        history: [], usage: { stt_sec: 0, llm_in: 0, llm_out: 0, tts_chars: 0, rt_sec: 0 }, started: new Date().toISOString() };
+      sessions.set(id, s);
+      if (s.engine === 'realtime') {
+        const r = await fetch('https://api.openai.com/v1/realtime/client_secrets', {
+          method: 'POST', headers: { Authorization: `Bearer ${OPENAI_KEY}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ expires_after: { anchor: 'created_at', seconds: 600 }, session: {
+            type: 'realtime', model: MODELS.realtime,
+            instructions: personaPrompt(s.inst, DATA[s.inst], p).replace(/כשהשיחה נגמרת[^\n]*/, 'כשהשיחה נגמרת, פשוט תיפרד.')
+              + '\n\nדבר בעברית ישראלית טבעית במבטא ישראלי. כשהשיחה מתחילה, ענה לטלפון במילה אחת או שתיים (למשל "הלו?" או "כן?").',
+            audio: { input: { transcription: { model: MODELS.stt, language: 'he' }, turn_detection: { type: 'server_vad', silence_duration_ms: 700 } },
+              output: { voice: p.gender === 'f' ? 'marin' : 'cedar' } },
+          } }),
+        });
+        const j = await r.json();
+        if (!r.ok) return json(res, 502, { error: `realtime ${r.status}: ${JSON.stringify(j).slice(0, 300)}` });
+        return json(res, 200, { id, persona: { name: p.name, level: p.level }, ephemeral: j.value, model: MODELS.realtime });
+      }
+      const first = await donorReply(s);
+      return json(res, 200, { id, persona: { name: p.name, level: p.level }, ...first });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/turn') {
+      const s = sessions.get(url.searchParams.get('id'));
+      if (!s) return json(res, 404, { error: 'no session' });
+      const buf = await readBody(req);
+      s.usage.stt_sec += Number(url.searchParams.get('sec') || 0);
+      const t0 = Date.now();
+      const text = await transcribe(buf, req.headers['content-type']);
+      const sttMs = Date.now() - t0;
+      s.history.push({ role: 'rep', text: text || '[לא נשמע]' });
+      const out = await donorReply(s);
+      return json(res, 200, { heard: text, ...out, ms: { stt: sttMs, ...out.ms } });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/score') {
+      const b = JSON.parse((await readBody(req)).toString() || '{}');
+      const s = sessions.get(b.id);
+      if (!s) return json(res, 404, { error: 'no session' });
+      if (Array.isArray(b.transcript)) s.history = b.transcript.filter((h) => h && h.text);
+      if (b.rt_sec) s.usage.rt_sec = Number(b.rt_sec);
+      if (s.history.filter((h) => h.role === 'rep').length === 0) return json(res, 400, { error: 'אין מה לבדוק: לא נאמר כלום בשיחה' });
+      const result = await score(s);
+      const cost = costEstimate(s);
+      saveSession(b.id, s, result);
+      return json(res, 200, { result, cost, usage: s.usage });
+    }
+    json(res, 404, { error: 'not found' });
+  } catch (e) {
+    console.error(new Date().toISOString(), url.pathname, e.message);
+    json(res, 500, { error: e.message });
+  }
+});
+
+server.listen(PORT, '127.0.0.1', () => console.log(`trainer on 127.0.0.1:${PORT} keys: openai=${!!OPENAI_KEY} anthropic=${!!ANTHROPIC_KEY} eleven=${!!ELEVEN_KEY}`));
