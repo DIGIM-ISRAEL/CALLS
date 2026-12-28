@@ -87,6 +87,7 @@ const $ = (id) => document.getElementById(id);
 const ENGINES = [
   { id: 'chain_openai', name: 'שרשרת · קול OpenAI', desc: 'תמלול ← Claude Haiku ← קול OpenAI. תור-תור, בלי קטיעות.' },
   { id: 'chain_elevenlabs', name: 'שרשרת · קול ElevenLabs', desc: 'אותו דבר, עם הקול של ElevenLabs (v3).' },
+  { id: 'chain_azure', name: 'שרשרת · קול Azure (ישראלי)', desc: 'אותו דבר, עם קולות עברית ילידיים של מיקרוסופט (אברי / הילה).' },
   { id: 'realtime', name: 'Realtime · OpenAI', desc: 'מודל קולי אחד, מהיר וטבעי. אפשר לקטוע אותו.' },
 ];
 let cfg, pick = { persona: null, engine: 'chain_openai' };
@@ -98,7 +99,7 @@ async function init() {
     `<div class="card pick" data-p="${p.id}"><span class="lvl">${p.level}</span><b>${p.name}</b><small>${p.summary}</small></div>`).join('');
   $('engines').innerHTML = ENGINES.map((e) => {
     const on = cfg.engines[e.id];
-    return `<div class="card pick ${on ? '' : 'dis'} ${e.id === pick.engine ? 'sel' : ''}" data-e="${e.id}"><b>${e.name}</b><small>${e.desc}${on ? '' : '<br>לא זמין: חסר מפתח ElevenLabs בשרת'}</small></div>`;
+    return `<div class="card pick ${on ? '' : 'dis'} ${e.id === pick.engine ? 'sel' : ''}" data-e="${e.id}"><b>${e.name}</b><small>${e.desc}${on ? '' : '<br>לא זמין: חסר מפתח בשרת'}</small></div>`;
   }).join('');
   document.querySelectorAll('[data-p]').forEach((el) => el.onclick = () => { pick.persona = el.dataset.p; mark('[data-p]', el); });
   document.querySelectorAll('[data-e]').forEach((el) => el.onclick = () => { if (el.classList.contains('dis')) return; pick.engine = el.dataset.e; mark('[data-e]', el); });
@@ -130,7 +131,7 @@ async function start() {
     S = { mic, engine: pick.engine, t0: Date.now(), turns: [], stopped: false, latencies: [] };
     $('setup').style.display = 'none'; $('call').style.display = 'block'; $('log').innerHTML = ''; $('callErr').textContent = '';
     S.tick = setInterval(() => { $('timer').textContent = fmt((Date.now() - S.t0) / 1000); $('lvl').style.width = Math.min(100, S.mic.level() * 900) + '%'; }, 100);
-    if (pick.engine === 'realtime') await startRealtime(); else await startChain(pick.engine === 'chain_elevenlabs' ? 'elevenlabs' : 'openai');
+    if (pick.engine === 'realtime') await startRealtime(); else await startChain(({ chain_elevenlabs: 'elevenlabs', chain_azure: 'azure' }[pick.engine] || 'openai'));
   } catch (e) { $('setupErr').textContent = 'שגיאה: ' + e.message; }
 }
 

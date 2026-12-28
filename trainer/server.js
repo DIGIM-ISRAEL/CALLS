@@ -23,6 +23,10 @@ const OPENAI_KEY = process.env.OPENAI_API_KEY || readFile('/var/calls-dialer/.op
 const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || envLine('/var/digim-selfhost/functions/.env', 'ANTHROPIC_API_KEY');
 const ELEVEN_KEY = readFile(path.join(DIR, '.elevenlabs-key'));
 const ELEVEN_VOICES = (() => { try { return JSON.parse(readFile(path.join(DIR, 'elevenlabs-voices.json'))); } catch { return {}; } })();
+// Azure Speech: native Israeli neural voices (he-IL). Key file + region file, both root-only.
+const AZURE_KEY = readFile(path.join(DIR, '.azure-speech-key'));
+const AZURE_REGION = readFile(path.join(DIR, '.azure-speech-region')) || 'westeurope';
+const AZURE_VOICES = { m: 'he-IL-AvriNeural', f: 'he-IL-HilaNeural' };
 
 const MODELS = {
   stt: 'gpt-4o-transcribe',
@@ -69,6 +73,18 @@ async function claude(model, system, messages, maxTokens) {
 }
 
 async function tts(text, persona, provider) {
+  if (provider === 'azure') {
+    if (!AZURE_KEY) throw new Error('no azure key');
+    const x = (s) => s.replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
+    const ssml = `<speak version="1.0" xml:lang="he-IL"><voice name="${AZURE_VOICES[persona.gender] || AZURE_VOICES.m}"><prosody rate="+5%">${x(text)}</prosody></voice></speak>`;
+    const r = await fetch(`https://${AZURE_REGION}.tts.speech.microsoft.com/cognitiveservices/v1`, {
+      method: 'POST',
+      headers: { 'Ocp-Apim-Subscription-Key': AZURE_KEY, 'Content-Type': 'application/ssml+xml', 'X-Microsoft-OutputFormat': 'audio-24khz-48kbitrate-mono-mp3', 'User-Agent': 'digim-trainer' },
+      body: ssml,
+    });
+    if (!r.ok) throw new Error(`azure ${r.status} ${(await r.text()).slice(0, 200)}`);
+    return Buffer.from(await r.arrayBuffer());
+  }
   if (provider === 'elevenlabs') {
     if (!ELEVEN_KEY) throw new Error('no elevenlabs key');
     const voice = ELEVEN_VOICES[persona.gender] || ELEVEN_VOICES.default;
@@ -146,7 +162,7 @@ function costEstimate(s) {
   const c = {
     stt: (u.stt_sec / 60) * 0.006,
     donor_llm: (u.llm_in * 0.10 + u.llm_out * 0.50) / 1e6,
-    tts: s.tts === 'elevenlabs' ? (u.tts_chars / 1000) * 0.10 : (u.tts_chars / 1000) * 0.02,
+    tts: (u.tts_chars / 1000) * ({ elevenlabs: 0.10, azure: 0.016 }[s.tts] || 0.02),
     score: ((u.score_in || 0) * 3 + (u.score_out || 0) * 15) / 1e6,
     realtime: (u.rt_sec / 60) * 0.10,
   };
@@ -173,7 +189,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/config') {
       return json(res, 200, {
         institutions: Object.fromEntries(Object.entries(PERSONAS).map(([k, ps]) => [k, ps.map(({ id, level, name, summary }) => ({ id, level, name, summary }))])),
-        engines: { chain_openai: true, chain_elevenlabs: !!(ELEVEN_KEY && (ELEVEN_VOICES.default || ELEVEN_VOICES.m)), realtime: !!OPENAI_KEY },
+        engines: { chain_openai: true, chain_elevenlabs: !!(ELEVEN_KEY && (ELEVEN_VOICES.default || ELEVEN_VOICES.m)), chain_azure: !!AZURE_KEY, realtime: !!OPENAI_KEY },
         models: MODELS,
       });
     }
@@ -182,7 +198,7 @@ const server = http.createServer(async (req, res) => {
       const p = findPersona(b.inst, b.persona);
       if (!p) return json(res, 400, { error: 'unknown persona' });
       const id = crypto.randomUUID();
-      const s = { inst: b.inst, persona: p.id, engine: b.engine || 'chain', tts: b.tts === 'elevenlabs' ? 'elevenlabs' : 'openai',
+      const s = { inst: b.inst, persona: p.id, engine: b.engine || 'chain', tts: ['elevenlabs', 'azure'].includes(b.tts) ? b.tts : 'openai',
         history: [], usage: { stt_sec: 0, llm_in: 0, llm_out: 0, tts_chars: 0, rt_sec: 0 }, started: new Date().toISOString() };
       sessions.set(id, s);
       if (s.engine === 'realtime') {
@@ -191,8 +207,8 @@ const server = http.createServer(async (req, res) => {
           body: JSON.stringify({ expires_after: { anchor: 'created_at', seconds: 600 }, session: {
             type: 'realtime', model: MODELS.realtime,
             instructions: personaPrompt(s.inst, DATA[s.inst], p).replace(/כשהשיחה נגמרת[^\n]*/, 'כשהשיחה נגמרת, פשוט תיפרד.')
-              + '\n\nדבר בעברית ישראלית טבעית במבטא ישראלי. כשהשיחה מתחילה, ענה לטלפון במילה אחת או שתיים (למשל "הלו?" או "כן?").',
-            audio: { input: { transcription: { model: MODELS.stt, language: 'he' }, turn_detection: { type: 'server_vad', silence_duration_ms: 700 } },
+              + '\n\nאם שמעת רק רעש, מילה בודדת לא ברורה או שקט, אל תענה: חכה שהטלפנית תדבר. לעולם אל תדבר פעמיים ברצף בלי שהיא ענתה.\nדבר בעברית ישראלית טבעית במבטא ישראלי. כשהשיחה מתחילה, ענה לטלפון במילה אחת או שתיים (למשל "הלו?" או "כן?").',
+            audio: { input: { transcription: { model: MODELS.stt, language: 'he' }, noise_reduction: { type: 'near_field' }, turn_detection: { type: 'semantic_vad', eagerness: 'low' } },
               output: { voice: p.gender === 'f' ? 'marin' : 'cedar' } },
           } }),
         });
