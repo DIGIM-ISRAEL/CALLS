@@ -43,11 +43,25 @@
   </section>
 
   <section id="home" class="hide">
-    <h1>אימון התרמה · <span id="instName">ישיבת דימונה</span></h1>
+    <h1>אימון התרמה</h1>
+    <div id="instBox" class="card" style="margin:10px 0 14px">
+      <label class="note" for="inst">מוסד</label>
+      <select id="inst" style="font:inherit;width:100%;padding:10px;border-radius:10px;border:1px solid var(--line);margin-top:4px"></select>
+      <div class="note" id="instMode" style="margin-top:6px"></div>
+    </div>
     <p class="sub">בכל שיחה מתקשרים לתורם אחר, אקראי, שמבוסס על תורם אמיתי של המוסד: אותן התנגדויות, ואותה התנהגות.
       האימון כולל <b id="rMin">3</b> שיחות לפחות. עוברים כשהממוצע של <span id="rMin2">3</span> השיחות האחרונות מגיע ל-<b id="rPass">70</b>.</p>
     <button class="big" id="startRun">התחל אימון</button>
     <p class="note" style="margin-top:8px">עדיף עם אוזניות. צריך לאשר גישה למיקרופון.</p>
+    <div id="adminBox" class="hide"><h2>ניהול מוסדות</h2>
+      <p class="note">מוסד עם 100 שיחות ומעלה מתאמן על תורמים אמיתיים שלו ומתעדכן כל לילה. מוסד חדש מתאמן לפי התסריט שמדביקים כאן, עם התנגדויות של תורמים אמיתיים ממוסדות אחרים, עד שמצטברות לו 100 שיחות.</p>
+      <div class="card"><table id="adminTable"></table></div>
+      <div id="scriptBox" class="card hide" style="margin-top:10px">
+        <b id="scriptTitle"></b>
+        <textarea id="scriptText" rows="12" style="width:100%;font:inherit;margin-top:8px;padding:10px;border-radius:10px;border:1px solid var(--line)" placeholder="הדביקו כאן את התסריט של המוסד: מי המוסד, למה תורמים, אפשרויות וסכומים, משפטי פתיחה וסגירה"></textarea>
+        <div class="row" style="margin-top:8px"><button id="scriptSave">שמירה ובנייה</button><button class="sec" id="scriptCancel">ביטול</button><span class="note" id="scriptMsg"></span></div>
+      </div>
+    </div>
     <div id="recentBox" class="hide"><h2>אימונים אחרונים</h2><div class="card" id="recent"></div></div>
     <p id="homeErr" class="err"></p>
   </section>
@@ -132,9 +146,38 @@ async function init() {
       $('recentBox').classList.remove('hide');
       $('recent').innerHTML = ME.recent.map((r) => `<div class="row" style="justify-content:space-between;padding:4px 0"><span>${new Date(r.started_at).toLocaleDateString('he-IL')} · ${r.calls} שיחות</span><span>${r.avg_last3 ?? '-'} ${r.passed ? '<b class="ok">✓ עבר</b>' : ''}</span></div>`).join('');
     }
+    const sel = $('inst'); const prev = sel.value;
+    sel.innerHTML = ME.institutions.map((i) => `<option value="${i.id}">${esc(i.name)}</option>`).join('');
+    if (prev && ME.institutions.some((i) => i.id === prev)) sel.value = prev;
+    const onInst = () => { const i = ME.institutions.find((x) => x.id === sel.value); $('instMode').textContent = i ? 'התורמים מבוססים על: ' + i.mode_he : ''; };
+    sel.onchange = onInst; onInst();
+    $('startRun').disabled = !ME.institutions.length;
+    if (!ME.institutions.length) $('homeErr').textContent = 'אין עדיין מוסד עם נתוני אימון שמשויך אליך.';
+    if (ME.isAdmin) loadAdmin();
     show('home');
   } catch (e) { show('home'); $('homeErr').textContent = e.message; }
 }
+
+// ---------- admin: institutions + scripts ----------
+let EDIT = null;
+async function loadAdmin() {
+  const list = await api('admin/institutions');
+  $('adminBox').classList.remove('hide');
+  const MODE = { real: '<span class="ok">שיחות אמיתיות</span>', script: '<span class="partial">לפי תסריט</span>', none: '<span class="missed">אין נתונים</span>' };
+  $('adminTable').innerHTML = list.map((i) => `<tr><td><b>${esc(i.name)}</b><div class="note">${i.calls} שיחות · ${i.seeds} תורמים לאימון${i.built_at ? ' · עודכן ' + new Date(i.built_at).toLocaleDateString('he-IL') : ''}${i.building ? ' · <b>בבנייה…</b>' : ''}${i.error ? ' · <span class="missed">שגיאה</span>' : ''}</div></td>
+    <td class="st">${MODE[i.mode] || i.mode}</td><td><button class="sec" data-id="${i.id}" data-name="${esc(i.name)}" style="padding:6px 12px">${i.has_script ? 'תסריט ✓' : 'תסריט'}</button></td></tr>`).join('');
+  $('adminTable').querySelectorAll('button').forEach((b) => b.onclick = async () => {
+    EDIT = b.dataset.id; $('scriptTitle').textContent = 'תסריט: ' + b.dataset.name; $('scriptMsg').textContent = '';
+    $('scriptText').value = (await api('admin/script?inst=' + EDIT)).script; $('scriptBox').classList.remove('hide'); $('scriptText').focus();
+  });
+}
+$('scriptCancel').onclick = () => { $('scriptBox').classList.add('hide'); EDIT = null; };
+$('scriptSave').onclick = async () => {
+  $('scriptSave').disabled = true;
+  try { await api('admin/script', { method: 'POST', body: JSON.stringify({ inst: EDIT, script: $('scriptText').value }) });
+    $('scriptMsg').textContent = 'נשמר. בונה את נתוני האימון (כדקה)…'; setTimeout(init, 60000); loadAdmin(); }
+  catch (e) { $('scriptMsg').textContent = e.message; } finally { $('scriptSave').disabled = false; }
+};
 
 // ---------- run ----------
 function drawSteps() {
@@ -147,7 +190,7 @@ function drawSteps() {
 }
 $('startRun').onclick = async () => {
   $('homeErr').textContent = ''; $('startRun').disabled = true;
-  try { RUN = await api('run/start', { method: 'POST', body: JSON.stringify({ inst: 'dimona' }) }); await startCall(); }
+  try { RUN = await api('run/start', { method: 'POST', body: JSON.stringify({ inst: $('inst').value }) }); await startCall(); }
   catch (e) { $('homeErr').textContent = e.message; show('home'); }
   finally { $('startRun').disabled = false; }
 };

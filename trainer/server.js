@@ -41,9 +41,29 @@ const CLERK_ISSUER = 'https://fit-hawk-96.clerk.accounts.dev';
 const ALLOWED_AZP = [/^https:\/\/app\.calls\.org\.il$/, /^http:\/\/localhost(:\d+)?$/];
 
 const MODELS = { stt: 'gpt-4o-transcribe', donor: 'claude-haiku-5-5', score: 'claude-sonnet-5-6', tts: 'gpt-4o-mini-tts' };
-const INSTITUTIONS = { dimona: 'ישיבת דימונה' };
-const DATA = {};
-for (const inst of Object.keys(INSTITUTIONS)) DATA[inst] = JSON.parse(readFile(path.join(DIR, 'data', `${inst}.json`)) || '{}');
+// Institutions come from the DB; each one's training data is data/<institution id>.json, built and kept up to date
+// by scripts/learn.py (nightly cron): real calls once it has >= 100, before that from the script an admin pasted here.
+const DATA_CACHE = new Map(); // id -> { mtime, data }
+function instData(id) {
+  if (!/^[0-9a-f-]{36}$/.test(String(id || ''))) return null;
+  const f = path.join(DIR, 'data', `${id}.json`);
+  let st; try { st = fs.statSync(f); } catch { return null; }
+  const hit = DATA_CACHE.get(id);
+  if (hit && hit.mtime === st.mtimeMs) return hit.data;
+  const data = JSON.parse(fs.readFileSync(f, 'utf8'));
+  DATA_CACHE.set(id, { mtime: st.mtimeMs, data });
+  return data;
+}
+const MODE_HE = { real: 'שיחות אמיתיות', script: 'לפי התסריט (עד שיצטברו 100 שיחות)' };
+async function institutionsFor(staff) {
+  const all = await pg('GET', '/institutions?select=id,name&enabled=eq.true&order=name');
+  let allowed = all.filter((i) => i.name !== 'ניהול');
+  if (!staff.isAdmin && !staff.demo) {
+    const mine = new Set(((await pg('GET', `/institution_reps?select=institution_id&user_email=ilike.${encodeURIComponent(staff.email)}`)) || []).map((r) => r.institution_id));
+    allowed = allowed.filter((i) => mine.has(i.id));
+  }
+  return allowed.map((i) => { const d = instData(i.id); return d?.seeds?.length ? { id: i.id, name: i.name, mode: d.meta?.mode, mode_he: MODE_HE[d.meta?.mode] || '' } : null; }).filter(Boolean);
+}
 
 const sessions = new Map(); // call id -> { run, inst, persona, engine, history, usage, started, rep }
 const runs = new Map();     // run id -> { id, rep, inst, used:Set, scores:[] }
@@ -101,9 +121,9 @@ async function requireStaff(req) {
 }
 
 // ---------- Postgres via PostgREST (service role) ----------
-async function pg(method, p, body) {
+async function pg(method, p, body, prefer = 'return=representation') {
   const r = await fetch(POSTGREST + p, {
-    method, headers: { Authorization: `Bearer ${SERVICE_KEY}`, 'Content-Type': 'application/json', Prefer: 'return=representation' },
+    method, headers: { Authorization: `Bearer ${SERVICE_KEY}`, 'Content-Type': 'application/json', Prefer: prefer },
     body: body ? JSON.stringify(body) : undefined,
   });
   const t = await r.text();
@@ -125,14 +145,26 @@ const progress = (run) => {
   return { calls: run.scores.length, scores: run.scores, avg_last3: avg, passed: run.scores.length >= MIN_CALLS && avg >= PASS_SCORE, min_calls: MIN_CALLS, pass_score: PASS_SCORE };
 };
 
+// Rebuild one institution's data in the background (after an admin saves its script).
+const building = new Set();
+function rebuild(id) {
+  if (building.has(id)) return;
+  building.add(id);
+  const { spawn } = require('child_process');
+  const p = spawn('python3', [path.join(DIR, 'scripts', 'learn.py'), 'build', id], { cwd: DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+  p.stdout.on('data', (d) => process.stdout.write('[learn] ' + d));
+  p.stderr.on('data', (d) => process.stdout.write('[learn] ' + d));
+  p.on('close', () => building.delete(id));
+}
+
 // ---------- chain engine pieces ----------
-async function transcribe(buf, mime) {
+async function transcribe(buf, mime, instName) {
   const fd = new FormData();
   const type = (mime || 'audio/webm').split(';')[0].trim();
   const ext = { 'audio/mpeg': 'mp3', 'audio/mp4': 'mp4', 'audio/ogg': 'ogg', 'audio/wav': 'wav', 'audio/webm': 'webm' }[type] || 'webm';
   fd.append('file', new Blob([buf], { type }), `turn.${ext}`);
   fd.append('model', MODELS.stt); fd.append('language', 'he');
-  fd.append('prompt', 'שיחת התרמה בטלפון. ישיבה, דימונה, הרב טורג\'מן, הוראת קבע, שעת לימוד, אברכים, קישור, וואטסאפ, ביט.');
+  fd.append('prompt', `שיחת התרמה בטלפון עבור ${instName || 'מוסד'}. הוראת קבע, קישור, וואטסאפ, ביט, תרומה.`);
   const r = await fetch('https://api.openai.com/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${OPENAI_KEY}` }, body: fd });
   if (!r.ok) throw new Error(`stt ${r.status} ${(await r.text()).slice(0, 200)}`);
   return ((await r.json()).text || '').trim();
@@ -158,7 +190,7 @@ async function tts(text, p) {
 async function donorReply(s) {
   const t0 = Date.now();
   const msgs = [{ role: 'user', content: '[הטלפון מצלצל ואתה עונה]' }, ...s.history.map((h) => ({ role: h.role === 'rep' ? 'user' : 'assistant', content: h.text || '...' }))];
-  const system = [{ type: 'text', text: personaPrompt(s.inst, DATA[s.inst], s.persona), cache_control: { type: 'ephemeral' } }];
+  const system = [{ type: 'text', text: personaPrompt(s.inst, instData(s.inst), s.persona), cache_control: { type: 'ephemeral' } }];
   const { text, usage } = await claude(MODELS.donor, system, msgs, 300);
   s.usage.llm_in += (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0);
   s.usage.llm_out += usage.output_tokens || 0;
@@ -202,7 +234,7 @@ const REPORT_SCHEMA = {
 };
 async function score(s) {
   const transcript = s.history.map((h) => `${h.role === 'rep' ? 'נציג' : 'תורם'}: ${h.text}`).join('\n');
-  const { text, usage } = await claude(MODELS.score, SCORE_SYSTEM(DATA[s.inst]), [{ role: 'user', content: `התמלול:\n${transcript}` }], 3000,
+  const { text, usage } = await claude(MODELS.score, SCORE_SYSTEM(instData(s.inst)), [{ role: 'user', content: `התמלול:\n${transcript}` }], 3000,
     { output_config: { format: { type: 'json_schema', schema: REPORT_SCHEMA } } });
   s.usage.score_in = usage.input_tokens; s.usage.score_out = usage.output_tokens;
   const r = JSON.parse(text);
@@ -238,7 +270,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && url.pathname === '/api/me') {
       const recent = await pg('GET', `/trainer_runs?rep_email=eq.${encodeURIComponent(staff.email)}&select=started_at,calls,avg_last3,passed&order=started_at.desc&limit=5`);
-      return json(res, 200, { email: staff.email, isAdmin: staff.isAdmin, demo: !!staff.demo, institutions: INSTITUTIONS, engine: ELEVEN_KEY && ELEVEN_AGENT ? 'eleven' : 'chain',
+      return json(res, 200, { email: staff.email, isAdmin: staff.isAdmin, demo: !!staff.demo, institutions: await institutionsFor(staff), engine: ELEVEN_KEY && ELEVEN_AGENT ? 'eleven' : 'chain',
         rules: { min_calls: MIN_CALLS, pass_score: PASS_SCORE }, recent });
     }
     if (req.method === 'POST' && url.pathname === '/api/setup-key') {
@@ -252,9 +284,30 @@ const server = http.createServer(async (req, res) => {
       ELEVEN_KEY = key;
       return json(res, 200, { ok: true });
     }
+    if (url.pathname.startsWith('/api/admin/') && !staff.isAdmin) return json(res, 403, { error: 'למנהלים בלבד' });
+    if (req.method === 'GET' && url.pathname === '/api/admin/institutions') {
+      const all = (await pg('GET', '/institutions?select=id,name&enabled=eq.true&order=name')).filter((i) => i.name !== 'ניהול');
+      const st = Object.fromEntries(((await pg('GET', '/trainer_institutions?select=institution_id,mode,calls_at_build,seeds,built_at,last_error,script')) || []).map((r) => [r.institution_id, r]));
+      return json(res, 200, all.map((i) => { const s = st[i.id] || {}; const d = instData(i.id);
+        return { id: i.id, name: i.name, mode: d?.meta?.mode || s.mode || 'none', calls: s.calls_at_build ?? d?.meta?.calls ?? 0, seeds: d?.meta?.seeds || 0,
+          built_at: d?.meta?.built_at || s.built_at, error: s.last_error, has_script: !!s.script, building: building.has(i.id) }; }));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/admin/script') {
+      const id = url.searchParams.get('inst');
+      const [r] = (await pg('GET', `/trainer_institutions?select=script&institution_id=eq.${encodeURIComponent(id)}`)) || [];
+      return json(res, 200, { script: r?.script || '' });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/admin/script') {
+      const { inst, script } = await bodyJson(req);
+      if (!/^[0-9a-f-]{36}$/.test(String(inst || ''))) return json(res, 400, { error: 'מוסד לא תקין' });
+      const text = String(script || '').trim().slice(0, 30000);
+      await pg('POST', '/trainer_institutions?on_conflict=institution_id', { institution_id: inst, script: text || null, updated_at: new Date().toISOString() }, 'resolution=merge-duplicates,return=minimal');
+      rebuild(inst);
+      return json(res, 200, { ok: true, building: true });
+    }
     if (req.method === 'POST' && url.pathname === '/api/run/start') {
-      const { inst = 'dimona' } = await bodyJson(req);
-      if (!DATA[inst]?.seeds?.length) return json(res, 400, { error: 'אין נתונים למוסד הזה' });
+      const { inst } = await bodyJson(req);
+      if (!(await institutionsFor(staff)).some((i) => i.id === inst)) return json(res, 400, { error: 'אין נתוני אימון למוסד הזה' });
       const [row] = await pg('POST', '/trainer_runs', { rep_email: staff.email, rep_user_id: staff.userId, institution: inst });
       runs.set(row.id, { id: row.id, rep: staff.email, inst, used: new Set(), scores: [] });
       return json(res, 200, { run_id: row.id, ...progress(runs.get(row.id)) });
@@ -263,7 +316,7 @@ const server = http.createServer(async (req, res) => {
       const b = await bodyJson(req);
       const run = await loadRun(b.run_id, staff.email);
       if (!run) return json(res, 404, { error: 'אימון לא נמצא' });
-      const persona = randomPersona(DATA[run.inst], run.used);
+      const persona = randomPersona(instData(run.inst), run.used);
       run.used.add(persona.seedIdx);
       const engine = b.engine === 'chain' || !(ELEVEN_KEY && ELEVEN_AGENT) ? 'chain' : 'eleven';
       const id = crypto.randomUUID();
@@ -275,7 +328,7 @@ const server = http.createServer(async (req, res) => {
         const r = await fetch(`https://api.elevenlabs.io/v1/convai/conversation/token?agent_id=${ELEVEN_AGENT}`, { headers: { 'xi-api-key': ELEVEN_KEY } });
         const j = await r.json();
         if (!r.ok) return json(res, 502, { error: `elevenlabs ${r.status}: ${JSON.stringify(j).slice(0, 200)}` });
-        const prompt = personaPrompt(run.inst, DATA[run.inst], persona).replace(/כשהשיחה נגמרת[^\n]*/, 'כשהשיחה נגמרת, פשוט תיפרד בקצרה.')
+        const prompt = personaPrompt(run.inst, instData(run.inst), persona).replace(/כשהשיחה נגמרת[^\n]*/, 'כשהשיחה נגמרת, פשוט תיפרד בקצרה.')
           + '\n\nאם שמעת רק רעש, מילה בודדת לא ברורה או שקט, אל תענה: חכה שהנציג ידבר. לעולם אל תדבר פעמיים ברצף בלי שהוא ענה.';
         return json(res, 200, { id, engine, persona: who, token: j.token,
           overrides: { agent: { prompt: { prompt }, firstMessage: persona.firstMessage, language: 'he' }, tts: { voiceId: persona.voice } } });
@@ -289,7 +342,7 @@ const server = http.createServer(async (req, res) => {
       const buf = await readBody(req);
       s.usage.stt_sec += Number(url.searchParams.get('sec') || 0);
       const t0 = Date.now();
-      const text = await transcribe(buf, req.headers['content-type']);
+      const text = await transcribe(buf, req.headers['content-type'], instData(s.inst)?.meta?.name);
       const sttMs = Date.now() - t0;
       s.history.push({ role: 'rep', text: text || '[לא נשמע]' });
       const out = await donorReply(s);

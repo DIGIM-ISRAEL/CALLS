@@ -26,7 +26,7 @@ const FIRST = ['הלו?', 'כן?', 'כן, מי זה?', 'הלו, מי מדבר?',
 
 const OBJ_HE = {
   timing: 'לא זמן טוב עכשיו', money: 'קושי כלכלי', not_interested: 'לא מעוניין', already_donates_elsewhere: 'תורם למקומות אחרים',
-  send_details: 'מבקש שישלחו לו פרטים / קישור', already_donated_here: 'כבר תרם לישיבה', needs_spouse: 'צריך לשאול את בן/בת הזוג',
+  send_details: 'מבקש שישלחו לו פרטים / קישור', already_donated_here: 'כבר תרם למוסד', needs_spouse: 'צריך לשאול את בן/בת הזוג',
   distrust: 'חשדנות', other: 'התנגדות אחרת',
 };
 const RESP_HE = {
@@ -94,8 +94,8 @@ function personaPrompt(inst, data, p) {
   const s = p.seed;
   const he = p.gender === 'f';
   const past = s.past_donor
-    ? (s.old_donation > 0 ? `${he ? 'תרמה' : 'תרם'} בעבר ${Math.round(s.old_donation)} ₪ לישיבה, ${he ? 'זוכרת' : 'זוכר'} את זה במעורפל` : `${he ? 'תרמה' : 'תרם'} בעבר לישיבה`)
-    : `לא ${he ? 'תרמה' : 'תרם'} בעבר לישיבה`;
+    ? (s.old_donation > 0 ? `${he ? 'תרמה' : 'תרם'} בעבר ${Math.round(s.old_donation)} ₪ למוסד, ${he ? 'זוכרת' : 'זוכר'} את זה במעורפל` : `${he ? 'תרמה' : 'תרם'} בעבר למוסד`)
+    : `לא ${he ? 'תרמה' : 'תרם'} בעבר למוסד`;
   const sample = Object.entries(data.objections || {})
     .flatMap(([t, qs]) => qs.slice(0, 2).map((q) => `- "${q}"`)).join('\n');
   return `אתה משחק תורם בסימולציית אימון לנציגי התרמה. הנציג מתאמן, ואתה הצד השני של שיחת טלפון אמיתית.
