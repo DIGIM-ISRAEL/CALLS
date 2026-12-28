@@ -14,7 +14,6 @@ Modes (per institution):
            objections only, no institution names).
 Rebuilt nightly when there are >= REBUILD_EVERY new calls since the last build. No donor names/phones are stored."""
 import json, os, random, re, subprocess, sys, time, urllib.parse, urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # /var/calls-trainer
@@ -160,19 +159,54 @@ def code_calls(inst, rows):
     todo = [r for r in rows if str(r['id']) not in done][:cap]
     system = CODE_SYSTEM.format(inst=inst['name'])
 
-    def one(r):
-        try:
-            return str(r['id']), claude('claude-sonnet-5-6', system, f"<transcript>\n{r['transcript'][:24000]}\n</transcript>", CODE_SCHEMA)
-        except Exception as e:
-            log('code failed', r['id'], str(e)[:120])
-            return str(r['id']), None
-    with ThreadPoolExecutor(6) as ex:
-        for k, v in ex.map(one, todo):
-            if v is not None:
-                done[k] = v
+    if todo:
+        for k, v in code_batch(system, todo).items():
+            done[k] = v
     json.dump(done, open(path, 'w'), ensure_ascii=False)
     log(inst['name'], 'coded', len(todo), 'total cached', len(done), 'left', max(0, len([r for r in rows if str(r['id']) not in done])))
     return done
+
+
+def code_batch(system, todo):
+    """Message Batches API: same model, prompt and schema as a direct call, half the price. Results usually come
+    back within minutes (up to 24h); the nightly job just waits. Calls that fail are retried on the next night."""
+    H = {'x-api-key': ANTHROPIC, 'anthropic-version': '2023-06-01'}
+    reqs = [{'custom_id': str(r['id']), 'params': {
+        'model': 'claude-sonnet-5-6', 'max_tokens': 4000,
+        'system': [{'type': 'text', 'text': system, 'cache_control': {'type': 'ephemeral'}}],
+        'output_config': {'format': {'type': 'json_schema', 'schema': CODE_SCHEMA}},
+        'messages': [{'role': 'user', 'content': f"<transcript>\n{r['transcript'][:24000]}\n</transcript>"}]}} for r in todo]
+    b = http('POST', 'https://api.anthropic.com/v1/messages/batches', {'requests': reqs}, H, timeout=300)
+    log('batch', b['id'], 'submitted', len(reqs))
+    t0 = time.time()
+    while b.get('processing_status') != 'ended':
+        if time.time() - t0 > 6 * 3600:
+            log('batch', b['id'], 'still running after 6h, cancelled; will retry next run')
+            http('POST', f"https://api.anthropic.com/v1/messages/batches/{b['id']}/cancel", {}, H)
+            return {}
+        time.sleep(30)
+        b = http('GET', f"https://api.anthropic.com/v1/messages/batches/{b['id']}", headers=H)
+    req = urllib.request.Request(b['results_url'], headers=H)
+    out, failed = {}, 0
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        for line in resp.read().decode().splitlines():
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            m = r.get('result', {}).get('message') if r.get('result', {}).get('type') == 'succeeded' else None
+            if not m or m.get('stop_reason') in ('refusal', 'max_tokens'):
+                failed += 1
+                continue
+            u = m.get('usage') or {}
+            usage['in'] += ((u.get('input_tokens') or 0) + (u.get('cache_read_input_tokens') or 0) * 0.1 + (u.get('cache_creation_input_tokens') or 0) * 1.25) * 0.5
+            usage['out'] += (u.get('output_tokens') or 0) * 0.5
+            usage['calls'] += 1
+            try:
+                out[r['custom_id']] = json.loads(next(c['text'] for c in m['content'] if c['type'] == 'text'))
+            except Exception:
+                failed += 1
+    log('batch', b['id'], 'done', len(out), 'failed', failed, f'{int(time.time() - t0)}s')
+    return out
 
 
 # ---------------------------------------------------------------- building
