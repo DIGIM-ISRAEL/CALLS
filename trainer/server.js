@@ -21,7 +21,7 @@ const envLine = (file, name) => (readFile(file).split('\n').find((l) => l.starts
 
 const OPENAI_KEY = process.env.OPENAI_API_KEY || readFile('/var/calls-dialer/.openai-key');
 const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || envLine('/var/digim-selfhost/functions/.env', 'ANTHROPIC_API_KEY');
-const ELEVEN_KEY = readFile(path.join(DIR, '.elevenlabs-key'));
+let ELEVEN_KEY = readFile(path.join(DIR, '.elevenlabs-key'));
 const ELEVEN_VOICES = (() => { try { return JSON.parse(readFile(path.join(DIR, 'elevenlabs-voices.json'))); } catch { return {}; } })();
 // Azure Speech: native Israeli neural voices (he-IL). Key file + region file, both root-only.
 const AZURE_KEY = readFile(path.join(DIR, '.azure-speech-key'));
@@ -185,6 +185,28 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(fs.readFileSync(path.join(DIR, 'public', 'index.html')));
+    }
+    // Key setup from the phone: the user pastes their own ElevenLabs key; it is checked against
+    // ElevenLabs, saved root-only on the server and never echoed back or logged. Only allowed while no key is set.
+    if (req.method === 'GET' && url.pathname === '/setup') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(`<!DOCTYPE html><html lang="he" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>חיבור ElevenLabs</title>
+<style>body{font-family:system-ui,Arial;max-width:520px;margin:40px auto;padding:0 16px;color:#1d2330}input,button{font:inherit;width:100%;padding:12px;border-radius:10px;border:1px solid #d1d5db;margin-top:10px;box-sizing:border-box}button{background:#2563eb;color:#fff;border:0}#m{margin-top:14px}</style></head><body>
+<h2>חיבור ElevenLabs למאמן</h2><p id="st">${ELEVEN_KEY ? 'כבר מחובר ✓' : 'הדביקו כאן את מפתח ה-API מ-ElevenLabs (Settings → API Keys). המפתח נשמר בשרת בלבד ולא מוצג שוב.'}</p>
+${ELEVEN_KEY ? '' : '<input id="k" type="password" autocomplete="off" placeholder="המפתח"><button id="b">שמירה</button>'}<div id="m"></div>
+<script>const b=document.getElementById('b');if(b)b.onclick=async()=>{b.disabled=true;const r=await fetch('api/setup-key',{method:'POST',body:JSON.stringify({key:document.getElementById('k').value.trim()})});const j=await r.json();document.getElementById('k').value='';document.getElementById('m').textContent=r.ok?'נשמר ✓ '+(j.note||''):'שגיאה: '+j.error;b.disabled=r.ok;};</script></body></html>`);
+    }
+    if (req.method === 'POST' && url.pathname === '/api/setup-key') {
+      if (ELEVEN_KEY) return json(res, 409, { error: 'כבר מוגדר מפתח' });
+      const { key } = JSON.parse((await readBody(req, 4096)).toString() || '{}');
+      if (!key || key.length < 20 || /\s/.test(key)) return json(res, 400, { error: 'המפתח לא נראה תקין' });
+      const r = await fetch('https://api.elevenlabs.io/v1/user', { headers: { 'xi-api-key': key } });
+      if (!r.ok) return json(res, 400, { error: `ElevenLabs דחו את המפתח (${r.status})` });
+      fs.writeFileSync(path.join(DIR, '.elevenlabs-key'), key, { mode: 0o600 });
+      ELEVEN_KEY = key;
+      const u = await r.json().catch(() => ({}));
+      console.log(new Date().toISOString(), 'elevenlabs key saved via /setup');
+      return json(res, 200, { ok: true, note: u?.subscription?.tier ? `חבילה: ${u.subscription.tier}` : '' });
     }
     if (req.method === 'GET' && url.pathname === '/api/config') {
       return json(res, 200, {

@@ -2,3 +2,5 @@ sessions/
 data/
 .elevenlabs-key
 elevenlabs-voices.json
+.env
+.env.*
