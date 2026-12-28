@@ -85,12 +85,13 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const ENGINES = [
+  { id: 'eleven', name: 'ElevenLabs סוכן (מומלץ)', desc: 'שיחה טבעית: מזהה מתי סיימת לדבר, אפשר לקטוע. קול v4 Turbo בעברית.' },
   { id: 'chain_openai', name: 'שרשרת · קול OpenAI', desc: 'תמלול ← Claude Haiku ← קול OpenAI. תור-תור, בלי קטיעות.' },
   { id: 'chain_elevenlabs', name: 'שרשרת · קול ElevenLabs', desc: 'אותו דבר, עם הקול של ElevenLabs (v3).' },
   { id: 'chain_azure', name: 'שרשרת · קול Azure (ישראלי)', desc: 'אותו דבר, עם קולות עברית ילידיים של מיקרוסופט (אברי / הילה).' },
   { id: 'realtime', name: 'Realtime · OpenAI', desc: 'מודל קולי אחד, מהיר וטבעי. אפשר לקטוע אותו.' },
 ];
-let cfg, pick = { persona: null, engine: 'chain_openai' };
+let cfg, pick = { persona: null, engine: 'eleven' };
 let S = null; // current call state
 
 async function init() {
@@ -131,7 +132,7 @@ async function start() {
     S = { mic, engine: pick.engine, t0: Date.now(), turns: [], stopped: false, latencies: [] };
     $('setup').style.display = 'none'; $('call').style.display = 'block'; $('log').innerHTML = ''; $('callErr').textContent = '';
     S.tick = setInterval(() => { $('timer').textContent = fmt((Date.now() - S.t0) / 1000); $('lvl').style.width = Math.min(100, S.mic.level() * 900) + '%'; }, 100);
-    if (pick.engine === 'realtime') await startRealtime(); else await startChain(({ chain_elevenlabs: 'elevenlabs', chain_azure: 'azure' }[pick.engine] || 'openai'));
+    if (pick.engine === 'eleven') await startEleven(); else if (pick.engine === 'realtime') await startRealtime(); else await startChain(({ chain_elevenlabs: 'elevenlabs', chain_azure: 'azure' }[pick.engine] || 'openai'));
   } catch (e) { $('setupErr').textContent = 'שגיאה: ' + e.message; }
 }
 
@@ -189,6 +190,27 @@ function listen() {
   }, 50);
 }
 
+// ---------- ElevenLabs agent engine ----------
+async function startEleven() {
+  setStatus('מתחבר…');
+  const r = await fetch('api/start', { method: 'POST', body: JSON.stringify({ inst: 'dimona', persona: pick.persona, engine: 'eleven' }) });
+  const j = await r.json(); if (!r.ok) throw new Error(j.error);
+  S.id = j.id; S.elMsgs = []; $('who').textContent = `${j.persona.name} · ${j.persona.level} · ElevenLabs`;
+  S.mic.stream.getTracks().forEach((t) => t.stop()); // the SDK opens its own mic; keep our meter off to avoid two captures
+  const { Conversation } = await import('https://esm.sh/@elevenlabs/client');
+  S.el = await Conversation.startSession({
+    conversationToken: j.token, connectionType: 'webrtc', overrides: j.overrides,
+    onConnect: () => setStatus('בשיחה'),
+    onDisconnect: () => { if (!S.finishing) finish(); },
+    onModeChange: (m) => setStatus((m.mode || m) === 'speaking' ? 'התורם מדבר…' : 'מקשיב לך…'),
+    onMessage: (m) => { const role = (m.source || m.role) === 'user' ? 'rep' : 'donor'; const text = (m.message || '').trim(); if (!text) return;
+      const prev = m.response_id && S.elMsgs.find((x) => x.rid === m.response_id);
+      if (prev) { prev.text = text; prev.el.textContent = text; return; } // streamed part / correction of the same response
+      const it = { role, text, rid: m.response_id, el: bubble(role, text) }; S.elMsgs.push(it); },
+    onError: (e) => { $('callErr').textContent = 'שגיאה: ' + (e && e.message ? e.message : JSON.stringify(e)).slice(0, 300); },
+  });
+}
+
 // ---------- realtime engine ----------
 async function startRealtime() {
   setStatus('מתחבר…');
@@ -231,11 +253,12 @@ async function finish() {
   clearInterval(S.tick); if (S.audio) S.audio.pause(); if (S.forceStop) S.forceStop();
   const rtSec = (Date.now() - S.t0) / 1000;
   let transcript;
+  if (S.el) { transcript = S.elMsgs.map(({ role, text }) => ({ role, text })); try { await S.el.endSession(); } catch {} }
   if (S.pc) { transcript = S.order.map((id) => S.items.get(id)).filter((x) => x.text).map((x) => ({ role: x.role, text: x.text })); S.pc.close(); }
-  S.mic.stream.getTracks().forEach((t) => t.stop()); S.mic.ctx.close();
+  S.mic.stream.getTracks().forEach((t) => t.stop()); try { S.mic.ctx.close(); } catch {}
   setStatus('בודק את השיחה…'); $('done').style.display = 'none'; $('hang').disabled = true;
   try {
-    const r = await fetch('api/score', { method: 'POST', body: JSON.stringify({ id: S.id, transcript, rt_sec: S.pc ? rtSec : 0 }) });
+    const r = await fetch('api/score', { method: 'POST', body: JSON.stringify({ id: S.id, transcript, rt_sec: (S.pc || S.el) ? rtSec : 0 }) });
     const j = await r.json(); if (!r.ok) throw new Error(j.error);
     showResult(j, rtSec);
   } catch (e) { $('callErr').textContent = 'שגיאה בציון: ' + e.message; $('hang').disabled = false; }

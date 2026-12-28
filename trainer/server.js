@@ -24,6 +24,8 @@ const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || envLine('/var/digim-selfh
 let ELEVEN_KEY = readFile(path.join(DIR, '.elevenlabs-key'));
 const ELEVEN_VOICES = (() => { try { return JSON.parse(readFile(path.join(DIR, 'elevenlabs-voices.json'))); } catch { return {}; } })();
 // Azure Speech: native Israeli neural voices (he-IL). Key file + region file, both root-only.
+const ELEVEN_AGENT = (() => { try { return JSON.parse(readFile(path.join(DIR, 'elevenlabs-agent.json'))).agent_id; } catch { return ''; } })();
+const ELEVEN_AGENT_VOICES = { m: 'CwhRBWXzGAHq8TQ4Fs17', f: 'XrExE9yKIg1WjnnlVkGX' }; // premade (free plan); Hebrew via eleven_v4_turbo
 const AZURE_KEY = readFile(path.join(DIR, '.azure-speech-key'));
 const AZURE_REGION = readFile(path.join(DIR, '.azure-speech-region')) || 'westeurope';
 const AZURE_VOICES = { m: 'he-IL-AvriNeural', f: 'he-IL-HilaNeural' };
@@ -164,7 +166,8 @@ function costEstimate(s) {
     donor_llm: (u.llm_in * 0.10 + u.llm_out * 0.50) / 1e6,
     tts: (u.tts_chars / 1000) * ({ elevenlabs: 0.10, azure: 0.016 }[s.tts] || 0.02),
     score: ((u.score_in || 0) * 3 + (u.score_out || 0) * 15) / 1e6,
-    realtime: (u.rt_sec / 60) * 0.10,
+    realtime: s.engine === 'realtime' ? (u.rt_sec / 60) * 0.10 : 0,
+    elevenlabs_agent: s.engine === 'eleven' ? (u.rt_sec / 60) * 0.08 : 0,
   };
   c.total = Object.values(c).reduce((a, b) => a + b, 0);
   for (const k of Object.keys(c)) c[k] = Math.round(c[k] * 10000) / 10000;
@@ -211,7 +214,7 @@ ${ELEVEN_KEY ? '' : '<input id="k" type="password" autocomplete="off" placeholde
     if (req.method === 'GET' && url.pathname === '/api/config') {
       return json(res, 200, {
         institutions: Object.fromEntries(Object.entries(PERSONAS).map(([k, ps]) => [k, ps.map(({ id, level, name, summary }) => ({ id, level, name, summary }))])),
-        engines: { chain_openai: true, chain_elevenlabs: !!(ELEVEN_KEY && (ELEVEN_VOICES.default || ELEVEN_VOICES.m)), chain_azure: !!AZURE_KEY, realtime: !!OPENAI_KEY },
+        engines: { chain_openai: true, chain_elevenlabs: !!(ELEVEN_KEY && (ELEVEN_VOICES.default || ELEVEN_VOICES.m)), chain_azure: !!AZURE_KEY, eleven: !!(ELEVEN_KEY && ELEVEN_AGENT), realtime: !!OPENAI_KEY },
         models: MODELS,
       });
     }
@@ -223,6 +226,16 @@ ${ELEVEN_KEY ? '' : '<input id="k" type="password" autocomplete="off" placeholde
       const s = { inst: b.inst, persona: p.id, engine: b.engine || 'chain', tts: ['elevenlabs', 'azure'].includes(b.tts) ? b.tts : 'openai',
         history: [], usage: { stt_sec: 0, llm_in: 0, llm_out: 0, tts_chars: 0, rt_sec: 0 }, started: new Date().toISOString() };
       sessions.set(id, s);
+      if (s.engine === 'eleven') {
+        // ElevenLabs Agent (Scribe v3.5 + turn_v4 + Claude Haiku + v4 Turbo); the persona is sent as a per-session override.
+        const r = await fetch(`https://api.elevenlabs.io/v1/convai/conversation/token?agent_id=${ELEVEN_AGENT}`, { headers: { 'xi-api-key': ELEVEN_KEY } });
+        const j = await r.json();
+        if (!r.ok) return json(res, 502, { error: `elevenlabs ${r.status}: ${JSON.stringify(j).slice(0, 300)}` });
+        const prompt = personaPrompt(s.inst, DATA[s.inst], p).replace(/כשהשיחה נגמרת[^\n]*/, 'כשהשיחה נגמרת, פשוט תיפרד בקצרה.')
+          + '\n\nאם שמעת רק רעש, מילה בודדת לא ברורה או שקט, אל תענה: חכה שהטלפנית תדבר. לעולם אל תדבר פעמיים ברצף בלי שהיא ענתה.';
+        return json(res, 200, { id, persona: { name: p.name, level: p.level }, token: j.token,
+          overrides: { agent: { prompt: { prompt }, firstMessage: p.id === 'yossi' ? 'כן, מי זה?' : 'הלו?', language: 'he' }, tts: { voiceId: ELEVEN_AGENT_VOICES[p.gender] } } });
+      }
       if (s.engine === 'realtime') {
         const r = await fetch('https://api.openai.com/v1/realtime/client_secrets', {
           method: 'POST', headers: { Authorization: `Bearer ${OPENAI_KEY}`, 'content-type': 'application/json' },
