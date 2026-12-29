@@ -43,7 +43,10 @@
   </section>
 
   <section id="home" class="hide">
-    <h1>אימון התרמה</h1>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+      <h1>אימון התרמה</h1>
+      <a href="/leads" id="toLeads" style="font-size:14px;white-space:nowrap">לרשימת הלידים ←</a>
+    </div>
     <div id="instBox" class="card" style="margin:10px 0 14px">
       <label class="note" for="inst">מוסד</label>
       <select id="inst" style="font:inherit;width:100%;padding:10px;border-radius:10px;border:1px solid var(--line);margin-top:4px"></select>
@@ -107,6 +110,7 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const DEMO = location.pathname.startsWith('/trainer-demo');
+if (DEMO) document.getElementById('toLeads').remove();
 const CLERK_PK = 'pk_test_Zml0LWhhd2stOTYuY2xlcmsuYWNjb3VudHMuZGV2JA';
 let ME = null, RUN = null, S = null;
 
