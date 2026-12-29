@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>מפתחות מערכת הטלפנים</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d2330; --mut:#6b7280; --line:#e5e7eb; --acc:#2563eb; --ok:#16a34a; --bad:#dc2626; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, "Segoe UI", Arial, sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width: 640px; margin: 0 auto; padding: 22px 16px 60px; }
+  h1 { font-size: 22px; margin: 0 0 4px; } h2 { font-size: 17px; margin: 0; }
+  .sub { color: var(--mut); margin: 0 0 16px; font-size: 14px; line-height:1.55; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:12px; }
+  button { font: inherit; border:0; border-radius:10px; padding:11px 16px; cursor:pointer; background:var(--acc); color:#fff; }
+  button.sec { background:#e5e7eb; color:var(--ink); } button:disabled { opacity:.5; cursor:default; }
+  input { font: inherit; width:100%; padding:11px; border-radius:10px; border:1px solid var(--line); direction:ltr; text-align:left; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; } .between { justify-content:space-between; }
+  .note { font-size:13px; color:var(--mut); line-height:1.5; } .hide { display:none !important; }
+  .msg { font-size:14px; margin-top:8px; white-space:pre-wrap; } .ok { color:var(--ok); } .bad { color:var(--bad); }
+  .k { font-family: ui-monospace, Consolas, monospace; direction:ltr; display:inline-block; }
+  ul { margin: 6px 0 10px; padding-inline-start: 20px; font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <section id="login" class="hide card">
+    <h1>מפתחות מערכת הטלפנים</h1>
+    <p class="sub">צריך להיות מחוברים לאפליקציה עם משתמש מנהל.</p>
+    <a href="/"><button>להתחברות לאפליקציה</button></a>
+  </section>
+  <section id="home" class="hide">
+    <h1>מפתחות מערכת הטלפנים</h1>
+    <p class="sub">כאן מחליפים את המפתחות של מערכת הטלפנים בלבד. קיל גונג נשאר עם המפתחות שלו.
+      מפתח חדש נבדק מול הספק (כולל שיש בחשבון יתרה) לפני שהוא נשמר, ואחרי השמירה כל השירותים עוברים אליו לבד.
+      המפתח המלא לא מוצג ולא נשמר בשום מקום מלבד השרת.</p>
+    <div id="list"></div>
+    <p class="note" id="who"></p>
+  </section>
+  <p id="err" class="msg bad"></p>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const CLERK_PK = 'pk_test_Zml0LWhhd2stOTYuY2xlcmsuYWNjb3VudHMuZGV2JA';
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function show(id) { for (const s of ['login', 'home']) $(s).classList.toggle('hide', s !== id); }
+
+async function loadClerk() {
+  await new Promise((ok, bad) => {
+    const sc = document.createElement('script');
+    sc.src = 'https://fit-hawk-96.clerk.accounts.dev/npm/@clerk/clerk-js@5/dist/clerk.browser.js';
+    sc.setAttribute('data-clerk-publishable-key', CLERK_PK); sc.async = true;
+    sc.onload = ok; sc.onerror = () => bad(new Error('clerk load failed'));
+    document.head.appendChild(sc);
+  });
+  await window.Clerk.load();
+  return !!window.Clerk.user;
+}
+async function api(p, body) {
+  const headers = { 'x-clerk-token': await window.Clerk.session.getToken() };
+  if (body) headers['content-type'] = 'application/json';
+  const r = await fetch('api/' + p, { method: body ? 'POST' : 'GET', headers, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401) { show('login'); throw new Error(j.error || 'צריך להתחבר'); }
+  if (!r.ok) throw new Error(j.error || ('שגיאה ' + r.status));
+  return j;
+}
+
+function card(p) {
+  const when = p.updated_at ? `הוחלף ${new Date(p.updated_at).toLocaleString('he-IL')}${p.updated_by ? ' ע"י ' + esc(p.updated_by) : ''}` : 'לא הוחלף מכאן עדיין';
+  return `<div class="card" id="c-${p.id}">
+    <div class="row between"><h2>${esc(p.label)}</h2><span class="k">${p.set ? esc(p.last4) : 'אין מפתח'}</span></div>
+    <ul>${p.uses.map((u) => `<li>${esc(u)}</li>`).join('')}</ul>
+    <div class="note">${when}</div>
+    <div class="row" style="margin-top:10px">
+      <input type="password" id="in-${p.id}" placeholder="מפתח חדש" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button data-save="${p.id}">בדיקה ושמירה</button>
+      <button class="sec" data-check="${p.id}">בדיקת המפתח הנוכחי</button>
+    </div>
+    <div class="msg" id="m-${p.id}"></div>
+  </div>`;
+}
+async function load() {
+  const s = await api('status');
+  $('who').textContent = 'מחובר: ' + s.email;
+  $('list').innerHTML = s.providers.map(card).join('');
+  show('home');
+}
+document.addEventListener('click', async (e) => {
+  const save = e.target.dataset?.save, check = e.target.dataset?.check;
+  if (!save && !check) return;
+  const id = save || check, m = $('m-' + id), btn = e.target;
+  btn.disabled = true; m.className = 'msg'; m.textContent = save ? 'בודק את המפתח מול הספק…' : 'בודק…';
+  try {
+    if (save) {
+      const inp = $('in-' + id); const key = inp.value.trim();
+      if (!key) throw new Error('צריך להדביק מפתח');
+      const r = await api('set', { provider: id, key });
+      inp.value = '';
+      const bad = (r.restarted || []).filter((x) => !x.ok);
+      await load();
+      const m2 = $('m-' + id);
+      m2.className = 'msg ' + (bad.length ? 'bad' : 'ok');
+      m2.textContent = `נשמר ✓ (${r.last4}). כל השירותים עברו למפתח החדש.` + (r.note ? '\n' + r.note : '') + (bad.length ? '\nלא הצלחתי להפעיל מחדש: ' + bad.map((x) => x.name).join(', ') : '');
+    } else {
+      const r = await api('check', { provider: id });
+      m.className = 'msg ' + (r.ok ? 'ok' : 'bad');
+      m.textContent = r.ok ? 'המפתח הנוכחי עובד ✓' : r.error;
+    }
+  } catch (err) { m.className = 'msg bad'; m.textContent = err.message; }
+  finally { btn.disabled = false; }
+});
+(async () => {
+  try {
+    if (!(await loadClerk())) return show('login');
+    await load();
+  } catch (err) { $('err').textContent = err.message; }
+})();
+</script>
+</body>
+</html>

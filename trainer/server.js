@@ -22,16 +22,27 @@ const PORT = Number(process.env.TRAINER_PORT || 3030);
 const DIR = __dirname;
 const MIN_CALLS = 3;
 const PASS_SCORE = 70;
-const readFile = (p) => { try { return fs.readFileSync(p, 'utf8').trim(); } catch { return ''; } };
+// Key files are re-read whenever they change (the keys screen at /keys/ replaces them), so no restart is needed.
+const FILE_CACHE = new Map(); // path -> { mtime, text }
+const readFile = (p) => {
+  let st; try { st = fs.statSync(p); } catch { return ''; }
+  const hit = FILE_CACHE.get(p);
+  if (hit && hit.mtime === st.mtimeMs) return hit.text;
+  let text = ''; try { text = fs.readFileSync(p, 'utf8').trim(); } catch {}
+  FILE_CACHE.set(p, { mtime: st.mtimeMs, text });
+  return text;
+};
 const FN_ENV = '/var/digim-selfhost/functions/.env';
 const envLine = (file, name) => (readFile(file).split('\n').find((l) => l.startsWith(name + '=')) || '').slice(name.length + 1).trim();
 
-const OPENAI_KEY = process.env.OPENAI_API_KEY || readFile('/var/calls-dialer/.openai-key');
-const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || envLine(FN_ENV, 'ANTHROPIC_API_KEY');
-const SERVICE_KEY = envLine(FN_ENV, 'SUPABASE_SERVICE_ROLE_KEY');
+const KEY = {
+  openai: () => readFile('/var/calls-dialer/.openai-key'),
+  anthropic: () => envLine(FN_ENV, 'ANTHROPIC_API_KEY'),
+  service: () => envLine(FN_ENV, 'SUPABASE_SERVICE_ROLE_KEY'),
+  eleven: () => readFile(path.join(DIR, '.elevenlabs-key')),
+  agent: () => { try { return JSON.parse(readFile(path.join(DIR, 'elevenlabs-agent.json'))).agent_id; } catch { return ''; } },
+};
 const POSTGREST = 'http://127.0.0.1:3010';
-let ELEVEN_KEY = readFile(path.join(DIR, '.elevenlabs-key'));
-const ELEVEN_AGENT = (() => { try { return JSON.parse(readFile(path.join(DIR, 'elevenlabs-agent.json'))).agent_id; } catch { return ''; } })();
 
 // Demo link for management (no app login): nginx /trainer-demo/ is behind basic auth and adds this
 // secret header; /trainer/ clears it. The demo user's results are saved under DEMO_EMAIL.
@@ -123,7 +134,7 @@ async function requireStaff(req) {
 // ---------- Postgres via PostgREST (service role) ----------
 async function pg(method, p, body, prefer = 'return=representation') {
   const r = await fetch(POSTGREST + p, {
-    method, headers: { Authorization: `Bearer ${SERVICE_KEY}`, 'Content-Type': 'application/json', Prefer: prefer },
+    method, headers: { Authorization: `Bearer ${KEY.service()}`, 'Content-Type': 'application/json', Prefer: prefer },
     body: body ? JSON.stringify(body) : undefined,
   });
   const t = await r.text();
@@ -165,13 +176,13 @@ async function transcribe(buf, mime, instName) {
   fd.append('file', new Blob([buf], { type }), `turn.${ext}`);
   fd.append('model', MODELS.stt); fd.append('language', 'he');
   fd.append('prompt', `שיחת התרמה בטלפון עבור ${instName || 'מוסד'}. הוראת קבע, קישור, וואטסאפ, ביט, תרומה.`);
-  const r = await fetch('https://api.openai.com/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${OPENAI_KEY}` }, body: fd });
+  const r = await fetch('https://api.openai.com/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${KEY.openai()}` }, body: fd });
   if (!r.ok) throw new Error(`stt ${r.status} ${(await r.text()).slice(0, 200)}`);
   return ((await r.json()).text || '').trim();
 }
 async function claude(model, system, messages, maxTokens, extra = {}) {
   const r = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST', headers: { 'x-api-key': ANTHROPIC_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    method: 'POST', headers: { 'x-api-key': KEY.anthropic(), 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
     body: JSON.stringify({ model, max_tokens: maxTokens, system, messages, ...extra }),
   });
   if (!r.ok) throw new Error(`claude ${r.status} ${(await r.text()).slice(0, 300)}`);
@@ -180,7 +191,7 @@ async function claude(model, system, messages, maxTokens, extra = {}) {
 }
 async function tts(text, p) {
   const r = await fetch('https://api.openai.com/v1/audio/speech', {
-    method: 'POST', headers: { Authorization: `Bearer ${OPENAI_KEY}`, 'content-type': 'application/json' },
+    method: 'POST', headers: { Authorization: `Bearer ${KEY.openai()}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model: MODELS.tts, voice: p.openaiVoice, input: text, response_format: 'mp3',
       instructions: 'דבר בעברית ישראלית טבעית ושוטפת, במבטא ישראלי, כמו אדם רגיל בשיחת טלפון.' }),
   });
@@ -270,19 +281,8 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && url.pathname === '/api/me') {
       const recent = await pg('GET', `/trainer_runs?rep_email=eq.${encodeURIComponent(staff.email)}&select=started_at,calls,avg_last3,passed&order=started_at.desc&limit=5`);
-      return json(res, 200, { email: staff.email, isAdmin: staff.isAdmin, demo: !!staff.demo, institutions: await institutionsFor(staff), engine: ELEVEN_KEY && ELEVEN_AGENT ? 'eleven' : 'chain',
+      return json(res, 200, { email: staff.email, isAdmin: staff.isAdmin, demo: !!staff.demo, institutions: await institutionsFor(staff), engine: KEY.eleven() && KEY.agent() ? 'eleven' : 'chain',
         rules: { min_calls: MIN_CALLS, pass_score: PASS_SCORE }, recent });
-    }
-    if (req.method === 'POST' && url.pathname === '/api/setup-key') {
-      if (!staff.isAdmin) return json(res, 403, { error: 'למנהלים בלבד' });
-      if (ELEVEN_KEY) return json(res, 409, { error: 'כבר מוגדר מפתח' });
-      const { key } = await bodyJson(req);
-      if (!key || key.length < 20 || /\s/.test(key)) return json(res, 400, { error: 'המפתח לא נראה תקין' });
-      const r = await fetch('https://api.elevenlabs.io/v1/user', { headers: { 'xi-api-key': key } });
-      if (!r.ok) return json(res, 400, { error: `ElevenLabs דחו את המפתח (${r.status})` });
-      fs.writeFileSync(path.join(DIR, '.elevenlabs-key'), key, { mode: 0o600 });
-      ELEVEN_KEY = key;
-      return json(res, 200, { ok: true });
     }
     if (url.pathname.startsWith('/api/admin/') && !staff.isAdmin) return json(res, 403, { error: 'למנהלים בלבד' });
     if (req.method === 'GET' && url.pathname === '/api/admin/institutions') {
@@ -318,14 +318,14 @@ const server = http.createServer(async (req, res) => {
       if (!run) return json(res, 404, { error: 'אימון לא נמצא' });
       const persona = randomPersona(instData(run.inst), run.used);
       run.used.add(persona.seedIdx);
-      const engine = b.engine === 'chain' || !(ELEVEN_KEY && ELEVEN_AGENT) ? 'chain' : 'eleven';
+      const engine = b.engine === 'chain' || !(KEY.eleven() && KEY.agent()) ? 'chain' : 'eleven';
       const id = crypto.randomUUID();
       const s = { run: run.id, inst: run.inst, persona, engine, rep: staff.email, history: [],
         usage: { stt_sec: 0, llm_in: 0, llm_out: 0, tts_chars: 0, rt_sec: 0 }, started: new Date().toISOString() };
       sessions.set(id, s);
       const who = { name: persona.name, call_no: run.scores.length + 1 };
       if (engine === 'eleven') {
-        const r = await fetch(`https://api.elevenlabs.io/v1/convai/conversation/token?agent_id=${ELEVEN_AGENT}`, { headers: { 'xi-api-key': ELEVEN_KEY } });
+        const r = await fetch(`https://api.elevenlabs.io/v1/convai/conversation/token?agent_id=${KEY.agent()}`, { headers: { 'xi-api-key': KEY.eleven() } });
         const j = await r.json();
         if (!r.ok) return json(res, 502, { error: `elevenlabs ${r.status}: ${JSON.stringify(j).slice(0, 200)}` });
         const prompt = personaPrompt(run.inst, instData(run.inst), persona).replace(/כשהשיחה נגמרת[^\n]*/, 'כשהשיחה נגמרת, פשוט תיפרד בקצרה.')
@@ -377,4 +377,4 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '127.0.0.1', () => console.log(`trainer on 127.0.0.1:${PORT} keys: openai=${!!OPENAI_KEY} anthropic=${!!ANTHROPIC_KEY} eleven=${!!ELEVEN_KEY} db=${!!SERVICE_KEY}`));
+server.listen(PORT, '127.0.0.1', () => console.log(`trainer on 127.0.0.1:${PORT} keys: openai=${!!KEY.openai()} anthropic=${!!KEY.anthropic()} eleven=${!!KEY.eleven()} db=${!!KEY.service()}`));
