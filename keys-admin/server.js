@@ -112,6 +112,18 @@ async function checkEleven(key, { create = true } = {}) {
   return { ok: true, newAgent, note: 'סוכן האימון נוצר מחדש בחשבון ElevenLabs החדש' };
 }
 
+// The key must belong to the app's Clerk instance (fit-hawk-96): its JWKS must match the one
+// the app's sessions are signed with.
+async function checkClerk(key) {
+  const r = await fetch('https://api.clerk.com/v1/jwks', { headers: { Authorization: `Bearer ${key}` } });
+  if (r.status === 401 || r.status === 403) return { ok: false, error: 'Clerk דחו את המפתח (לא תקין או בוטל)' };
+  if (!r.ok) return { ok: false, error: `Clerk ${r.status}: ${await errText(r)}` };
+  const mine = new Set(((await r.json()).keys || []).map((k) => k.kid));
+  const app = await fetch('https://fit-hawk-96.clerk.accounts.dev/.well-known/jwks.json').then((x) => x.json()).catch(() => ({}));
+  if (!(app.keys || []).some((k) => mine.has(k.kid))) return { ok: false, error: 'המפתח תקין אבל שייך לאפליקציית Clerk אחרת. צריך את ה-Secret key של fit-hawk-96' };
+  return { ok: true };
+}
+
 const PROVIDERS = {
   openai: {
     label: 'OpenAI', re: /^sk-[A-Za-z0-9_-]{20,300}$/,
@@ -133,6 +145,15 @@ const PROVIDERS = {
     read: () => readFile(path.join(TRAINER, '.elevenlabs-key')),
     write: (k) => writeAtomic(path.join(TRAINER, '.elevenlabs-key'), k),
     check: checkEleven, restart: [],
+  },
+  // Clerk is the app's sign-in (shared with Kill Gong - same instance). The secret key lets the
+  // functions link a new rep's Clerk account to their user_roles row (sync-identity) and send magic links.
+  clerk: {
+    label: 'Clerk (התחברות לאפליקציה)', re: /^sk_(test|live)_[A-Za-z0-9]{20,200}$/,
+    uses: ['חיבור טלפן חדש להרשאות שלו בכניסה הראשונה', 'קישורי כניסה (magic link)'],
+    read: () => { const v = envLine(FN_ENV, 'CLERK_SECRET_KEY'); return v === 'REPLACE_ME' ? '' : v; },
+    write: (k) => setEnvLine(FN_ENV, 'CLERK_SECRET_KEY', k),
+    check: checkClerk, restart: ['digim-functions'],
   },
 };
 
